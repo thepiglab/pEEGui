@@ -17,7 +17,7 @@ export const VIEW_CAP_SLOW = 8;      // ... when the measured speed is above 5 s
 export const MARGIN_S = 6;           // conditioning margin either side of a span (the longest filter is ~11 s)
 export const SPAN_WINDOWS = 12;      // windows per span sent to the worker
 export const FADE_MS = 150;
-export const DEFAULT_ENCODER = 'xl-clin';
+export const DEFAULT_ENCODER = 'xl-clin-40k';
 
 const ENC_BY_ID = new Map(ENCODERS.map((e) => [e.id, e]));
 const HEAD_BY_ID = new Map(HEADS.map((h) => [h.id, h]));
@@ -33,7 +33,6 @@ export function bundleUrl(enc, precision = 'int8') {
   return `${HF}/${enc.repo}/resolve/${enc.commit}/${f.file}`;
 }
 export function headUrl(enc, task) {
-  if (enc.heads.space) return `${HF}/spaces/${SPACE.repo}/resolve/${SPACE.commit}/${enc.heads.space}${task}.json`;
   return `${HF}/${enc.repo}/resolve/${enc.commit}/${enc.heads.repo}${task}.json`;
 }
 export const cardUrl = (enc) => `${HF}/${enc.repo}`;

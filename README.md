@@ -96,7 +96,8 @@ The Model tab runs the lab's public EEG encoders in this browser. Research model
 
 | | |
 |---|---|
-| Encoders | XL clinical, XL, 110M, XL clinical 40k, downloaded once from Hugging Face (92 to 567 MB) and kept in this browser |
+| Encoders | XL clinical (default), XL, XL clinical (20k), 110M; distilled 50M and 20M once their heads are out. Downloaded once from Hugging Face (92 to 567 MB) and kept in this browser |
+| Update | `python tools/make_registry.py` pins each encoder repo's current files and heads |
 | Heads | seizure (ICU, Siena, CHB-MIT), ICU patterns, abnormal, sleep stage, NMT events, dementia, motor imagery |
 | Runs | on the view, a selection or the whole recording (in the background, with Stop); results stream in window by window |
 | Drawn as | lanes under the expert's labels and rows of the trend strip: filled colour is the model, an outline the expert, a dark line where they differ |

@@ -208,11 +208,13 @@ pinned files can be asked for (404 otherwise); a file that does not match its SH
 The Model tab runs the encoders in a Web Worker (`js/predict-worker.js`); nothing about them goes through this server
 except the runtime above and the samples of the windows read.
 
-- **Registry** (`js/predict-registry.js`): four encoders (Hugging Face model repos at pinned commits, file sizes and
-  SHA-256 of the int8 and float16 bundles) and thirteen heads (classes, window length, the channels each reads, in
-  order). Heads of three encoders come from the Space at its pinned commit (`assets/m/<model>/heads/<task>.json`), the
-  40k encoder's from its own repo (`heads/<task>.json`); each is checked against its pinned SHA-256. The registry holds
-  no scores, and a head's `scores` block is dropped when it is parsed.
+- **Registry** (`js/predict-registry.js`): the encoders (Hugging Face model repos at pinned commits, file sizes and
+  SHA-256 of the int8 and float16 bundles and of each head file) and the thirteen tasks (classes, window length, the
+  channels each reads, in order). Every encoder's heads come from its own repo (`heads/<task>.json`) at the pinned
+  commit and are checked against their SHA-256. `python tools/make_registry.py` rewrites the encoder list from the
+  repos (it leaves out an encoder whose repo has no heads yet). The registry holds no scores, and a head's `scores`
+  block is dropped when it is parsed. Downloaded bundles are kept in the browser by their SHA-256, so a newer pinned
+  commit of the same file is not downloaded again.
 - **Downloads**: the bundle is fetched from `https://huggingface.co/<repo>/resolve/<commit>/<file>` (CORS; the LFS
   redirect to the CDN allows any origin) in 8 MB range requests, each kept in Cache Storage (`peegui-models-v1`), so a
   download resumes after a reload and a downloaded encoder loads without the network. The SHA-256 is computed while

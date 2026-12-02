@@ -61,8 +61,9 @@ function caps() {
   return { doing, wasm: hasWasm, simd, relaxed, coi, threads: coi && simd, cache: typeof caches !== 'undefined', cores: navigator.hardwareConcurrency || 4 };
 }
 
-const partKey = (b, i) => `${b.url}?sha=${b.sha256.slice(0, 16)}&part=${i}`;
-const doneKey = (b) => `${b.url}?sha=${b.sha256.slice(0, 16)}&done=1`;
+// Parts are kept by the file's SHA-256, not its URL, so a newer pinned commit of the same file is not fetched again.
+const partKey = (b, i) => `https://cache.peegui.invalid/sha256/${b.sha256}/part/${i}`;
+const doneKey = (b) => `https://cache.peegui.invalid/sha256/${b.sha256}/done`;
 const nParts = (b) => Math.ceil(b.bytes / PART);
 
 async function openCache() { try { return await caches.open(CACHE); } catch { return null; } }

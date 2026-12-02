@@ -26,7 +26,7 @@ test('registry: no scores, accuracy or results anywhere', () => {
 });
 
 test('registry: encoders, files and heads are consistent', () => {
-  assert.deepEqual(ENCODERS.map((e) => e.id), ['xl-clin', 'xl', '110m', 'xl-clin-40k']);
+  assert.deepEqual(ENCODERS.map((e) => e.id), ['xl-clin-40k', 'xl', 'xl-clin', '110m']);   // the first is the default
   for (const e of ENCODERS) {
     assert.match(e.commit, /^[0-9a-f]{40}$/);
     for (const p of ['int8', 'f16']) {
@@ -51,11 +51,11 @@ test('registry: encoders, files and heads are consistent', () => {
   assert.match(SPACE.commit, /^[0-9a-f]{40}$/);
 });
 
-test('URLs: pinned commits, the Space for three encoders, the repo for the 40k', () => {
+test('URLs: bundles and heads from each encoder\'s own repo at a pinned commit', () => {
   const xl = encoderById('xl-clin'), k40 = encoderById('xl-clin-40k');
   assert.equal(bundleUrl(xl, 'int8'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin/resolve/${xl.commit}/w12b_v29_xl_sc_20k_s1_i8.npz`);
   assert.ok(bundleUrl(xl, 'f16').endsWith('_f16.npz'));
-  assert.equal(headUrl(xl, 'chbmit'), `https://huggingface.co/spaces/mkieffer/eeg-encoder-demo/resolve/${SPACE.commit}/assets/m/v29-xl-salt-clin/heads/chbmit.json`);
+  assert.equal(headUrl(xl, 'chbmit'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin/resolve/${xl.commit}/heads/chbmit.json`);
   assert.equal(headUrl(k40, 'siena'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin-40k/resolve/${k40.commit}/heads/siena.json`);
   assert.equal(cardUrl(xl), 'https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin');
   assert.equal(runtimeUrl('http://127.0.0.1:8772/', 'mt-relaxed'), 'http://127.0.0.1:8772/runtime/mt-relaxed/eegfm_wasm.js');
