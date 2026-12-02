@@ -129,6 +129,17 @@ def test_edf_plus_sleep_stages_as_hypnogram(tmp_path):
     assert t["kind"] == "events" and [i["label"] for i in t["items"]] == ["Sleep stage 2", "x"]
 
 
+def test_edf_plus_aasm_stage_labels_as_hypnogram(tmp_path):
+    """HMC writes AASM labels: Sleep stage W/N1/N2/N3/R."""
+    anns = [(0.0, 30.0, "Sleep stage W"), (30.0, 30.0, "Sleep stage N1"), (60.0, 30.0, "Sleep stage N2"),
+            (90.0, 30.0, "Sleep stage N2"), (120.0, 30.0, "Sleep stage N3"), (150.0, 30.0, "Sleep stage R")]
+    edf(tmp_path / "h.edf", 180, 10, annotations=anns, plus=True, ann_spr=100)
+    (st,) = tracks(tmp_path, "h.edf", [])["tracks"]
+    assert st["kind"] == "stages" and st["labels"] == ["W", "R", "N1", "N2", "N3"]
+    assert [(i["t0"], i["t1"], i["label"]) for i in st["items"]] == [
+        (0, 30, "W"), (30, 60, "N1"), (60, 120, "N2"), (120, 150, "N3"), (150, 180, "R")]
+
+
 def test_tuh_formats(tmp_path):
     stem = "aaaaaaac_s001_t000"
     edf(tmp_path / "edf" / f"{stem}.edf", 60, 1, labels=("EEG FP1-REF",))

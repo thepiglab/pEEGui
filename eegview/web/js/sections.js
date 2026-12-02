@@ -13,6 +13,7 @@ import { channelSide, isEegKind } from './channels.js';
 import { clampPanelWidth, PANEL_LIMITS } from './layout.js';
 import { sideColor } from './plot.js';
 import { buildMeasures } from './measures.js';
+import { buildPredict } from './predict-panel.js';
 import { TREND_ROWS } from './trends.js';
 
 const SPANS = [
@@ -110,8 +111,16 @@ export function buildSections(app) {
       rows.forEach((el, i) => { el.set(c.rows.has(TREND_ROWS[i].id)); el.classList.toggle('tr-dim', !c.on); });
     }
     if (av.ok) sync();
+    // Predictions: one row per head shown (its strip row), under its own caption.
+    const pr = app.pred ? app.pred.stripMenuRows() : [];
+    const predRows = pr.map((r) => {
+      const el = checkRow(r.name, r.on, (v) => app.pred.setStrip(r.id, v));
+      el.setAttribute('data-item', '');
+      return el;
+    });
     return h('div', { class: 'menu menu-trends' }, master, h('div', { class: 'menu-sep' }), ...rows,
-      !av.ok ? h('div', { class: 'menu-caption', text: av.why || (app.rec ? 'Trends are not available for this recording.' : 'No recording open') }) : null);
+      !av.ok ? h('div', { class: 'menu-caption', text: av.why || (app.rec ? 'Trends are not available for this recording.' : 'No recording open') }) : null,
+      predRows.length ? h('div', { class: 'menu-sep' }) : null, predRows.length ? h('div', { class: 'menu-caption', text: 'Predictions' }) : null, ...predRows);
   }
   function refreshTrends() {
     const av = app.trendsAvailability();
@@ -156,6 +165,7 @@ export function buildSections(app) {
       ['Double-click', 'Zoom in at the pointer'], ['Ctrl + wheel', 'Zoom at the pointer'],
       ['Shift + drag', 'Measure a stretch: duration, frequency, peak-to-peak; drag its edges to adjust'],
       ['Trend strip', 'Click or drag to go there. Asymmetry bars below the line (blue): left alpha/delta lower; above (red): right lower'],
+      ['. ,', 'next / previous marked window'], ['r', 'run the model on the view'],
       ['Esc', 'Close a menu, clear a measurement']]
       .map(([k, d]) => h('div', { class: 'kbd-row' }, h('span', { class: 'kbd-key', text: k }), h('span', { text: d }))));
   document.body.append(kbdBack, kbd);
@@ -387,7 +397,8 @@ export function buildSections(app) {
   const offsetLine = h('div', { class: 'offset-line num' });
   const rampBar = h('div', { class: 'ramp' });
   const tokNote = h('div', { class: 'desc' });
-  const model = h('section', { class: 'sec sec-model' }, h('div', { class: 'pad' },
+  // The lab's token overlay: the last section of the Model tab, shown only when the server lists models.
+  const model = h('div', { class: 'sec-model' }, h('div', { class: 'pad' },
     modelBtn, modelDesc,
     h('div', { class: 'group' }, cWin, cTok, cP),
     h('div', { class: 'group run' }, runBtn, cFollow), runStatus, runNote,
@@ -445,6 +456,12 @@ export function buildSections(app) {
 
   const measures = buildMeasures(app, {
     isVisible: () => !app.compact && rightTab === 'measures' && !ui.app.classList.contains('right-closed'),
+  });
+
+  // ================================================================ Model: predictions (predict-panel.js)
+
+  const predict = buildPredict(app, {
+    isVisible: () => (app.compact ? ui.sheet.isOpen && ui.sheet.name === 'model' : rightTab === 'model' && !ui.app.classList.contains('right-closed')),
   });
 
   // ================================================================ Channels
@@ -531,11 +548,12 @@ export function buildSections(app) {
     rampBar.style.background = `linear-gradient(90deg, ${app.rampCss(0)}, ${app.rampCss(1)})`;
     refreshChannels();
     measures.refreshTheme();
+    predict.onShow();
   }
 
   // ================================================================ right-panel tabs
 
-  const tabs = [['measures', 'Measures', measures.el], ['events', 'Events', events],['model', 'Model', model], ['channels', 'Channels', channels], ['file', 'File', file]];
+  const tabs = [['measures', 'Measures', measures.el], ['events', 'Events', events], ['model', 'Model', predict.el], ['channels', 'Channels', channels], ['file', 'File', file]];
   const tabBtns = {};
   for (const [id, label] of tabs) {
     const b = h('button', { type: 'button', class: 'tab', role: 'tab', text: label, 'aria-selected': 'false' });
@@ -543,9 +561,8 @@ export function buildSections(app) {
     tabBtns[id] = b;
     ui.tabsEl.append(b);
   }
-  // The Model tab (and the phone's Model button) is offered only when the server lists models: none are
-  // registered, or the overlay is unavailable, and it is not shown at all.
-  const offeredTabs = () => tabs.map((t) => t[0]).filter((id) => id !== 'model' || app.models.length > 0);
+  // Every tab is offered; the Model tab's last section (the lab's token overlay) only when the server lists models.
+  const offeredTabs = () => tabs.map((t) => t[0]);
   ui.tabsEl.addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     const ids = offeredTabs();
@@ -560,14 +577,9 @@ export function buildSections(app) {
   let rightTab = wantTab;
   const shownTab = (id) => (offeredTabs().includes(id) ? id : 'events');
   function syncModelTab() {
-    const on = app.models.length > 0;
-    tabBtns.model.classList.toggle('hidden', !on);
-    if (ui.bottomBtns.model) ui.bottomBtns.model.classList.toggle('hidden', !on);
-    if (!on && ui.sheet.isOpen && ui.sheet.name === 'model') ui.sheet.close();
+    predict.setTokens(app.models.length > 0 ? model : null);
     if (shownTab(wantTab) !== rightTab) showTab(wantTab);
   }
-  tabBtns.model.classList.toggle('hidden', !app.models.length);   // hidden until the server lists models
-  if (ui.bottomBtns.model) ui.bottomBtns.model.classList.toggle('hidden', !app.models.length);
   function showTab(want) {
     wantTab = want;
     const id = shownTab(want);
@@ -578,6 +590,7 @@ export function buildSections(app) {
       ui.rightBody.replaceChildren(tabs.find((t) => t[0] === id)[2]);
       if (id === 'events') requestAnimationFrame(() => evVL.update());
       if (id === 'measures') requestAnimationFrame(() => measures.onShow());
+      if (id === 'model') requestAnimationFrame(() => predict.onShow());
     }
   }
 
@@ -587,7 +600,7 @@ export function buildSections(app) {
     recordings: ['Recordings', recordings, true],
     display: ['Display', display, false],
     annotations: ['Events', events, true],
-    model: ['Model', model, false],
+    model: ['Model', predict.el, false],
     more: ['More', more, false],
   };
   function openSheet(name) {
@@ -598,6 +611,7 @@ export function buildSections(app) {
     ui.sheet.open(name, title, el, { tall });
     if (name === 'recordings') { requestAnimationFrame(() => recList.list.update()); recList.resume(); }
     if (name === 'annotations') requestAnimationFrame(() => evVL.update());
+    if (name === 'model') predict.onShow();
   }
   ui.sheet.onClose = () => { for (const b of Object.values(ui.bottomBtns)) b.classList.remove('on'); };
   for (const [k, b] of Object.entries(ui.bottomBtns)) b.onclick = () => (ui.sheet.isOpen && ui.sheet.name === k ? ui.sheet.close() : openSheet(k));
@@ -674,7 +688,7 @@ export function buildSections(app) {
     recList.setRowH(rowH().rec);
     evVL.setRowH(rowH().ann);
     if (compact) {
-      for (const el of [recordings, display, events, model, channels, file, more, measures.el]) el.remove();
+      for (const el of [recordings, display, events, channels, file, more, measures.el, predict.el]) el.remove();
       ui.rightBody.replaceChildren();
     } else {
       ui.leftInner.replaceChildren(recordings);
@@ -712,6 +726,7 @@ export function buildSections(app) {
     refreshDisplay: () => { refreshDisplay(); refreshFile(); }, refreshChannels, refreshAnnotations, refreshModel, refreshModelStatus, refreshTheme,
     setSpanActive, highlightAnnotation, place, setEmpty, openSheet, refreshFile,
     measuresFrame: () => measures.frame(), refreshMeasures: () => measures.refresh(),
+    predictFrame: () => predict.frame(), refreshPredict: () => predict.refresh(),
     refreshTrends,
   };
 }

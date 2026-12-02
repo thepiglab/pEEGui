@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+import numpy as np
+
 from . import tiles
 from .cache import LRU
 from .errors import BadRequest, NotFound, ServiceError
@@ -25,6 +27,7 @@ from .listing import Listings
 from .registry import Registry, RegistryError
 from .registry import load as load_registry
 from .remote import RemoteBackend
+from .runtime import Runtime
 from .service import Service, raw_array
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -38,6 +41,14 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
 REMOTE_CACHED_OPS = ("tile", "recording", "annotations", "measures", "trends")
 REMOTE_CACHE_BYTES = 512 * 1024 * 1024
 DEFAULT_MODEL = {"id": "default", "name": "eegfm base preset", "builtin": True}
+# /api/samples (the predictions' raw input): at most this long a span, this many channels and values per request.
+SAMPLES_MAX_S = 900.0
+SAMPLES_MAX_CHANNELS = 256
+SAMPLES_MAX_VALUES = 1 << 24
+# Every reply: the page is cross-origin isolated, so the models' WebAssembly runtime can use threads
+# (SharedArrayBuffer). Everything the page loads is same-origin, and its fetches from Hugging Face use CORS.
+ISOLATION_HEADERS = (("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Embedder-Policy", "require-corp"),
+                     ("Cross-Origin-Resource-Policy", "same-origin"))
 
 
 class LocalBackend:
@@ -65,8 +76,10 @@ def _clean(obj):
 
 
 class App:
-    def __init__(self, registry: Registry, service: Service | None = None, backend_factory=None, web: Path = WEB):
+    def __init__(self, registry: Registry, service: Service | None = None, backend_factory=None, web: Path = WEB,
+                 runtime: Runtime | None = None):
         self.registry = registry
+        self.runtime = runtime or Runtime()
         self.service = service or Service()
         self.local = LocalBackend(self.service)
         self.backend_factory = backend_factory or (lambda host: RemoteBackend(host))
@@ -220,6 +233,34 @@ class App:
         self.model_cache.put(key, out)
         return out
 
+    # -- predictions --
+    def samples(self, q: dict) -> tuple:
+        """(header, float32 bytes) of the as-recorded samples of named channels over [t0, t1) (API.md)."""
+        entry = self.entry(q.get("ds"))
+        rid = q.get("rec")
+        if not rid:
+            raise BadRequest("missing argument 'rec'")
+        names = [n for n in str(q.get("channels") or "").split(",") if n]
+        if not names:
+            raise BadRequest("missing argument 'channels' (recorded channel labels, comma separated)")
+        if len(names) > SAMPLES_MAX_CHANNELS:
+            raise BadRequest(f"at most {SAMPLES_MAX_CHANNELS} channels per request")
+        try:
+            t0, t1 = float(q.get("t0", "")), float(q.get("t1", ""))
+        except ValueError:
+            raise BadRequest("t0 and t1 must be numbers")
+        if not (math.isfinite(t0) and math.isfinite(t1)) or t0 < 0 or t1 <= t0:
+            raise BadRequest("t0 and t1 must be finite with 0 <= t0 < t1")
+        if t1 - t0 > SAMPLES_MAX_S:
+            raise BadRequest(f"at most {SAMPLES_MAX_S:g} s per request")
+        info, _ = self.call(entry, "recording", {"rec": rid})
+        fs = float(info["fs"])
+        if len(names) * (t1 - t0) * fs > SAMPLES_MAX_VALUES:
+            raise BadRequest(f"at most {SAMPLES_MAX_VALUES} sample values per request; ask for a shorter span")
+        res, payload = self.call(entry, "raw", {"rec": rid, "t0": t0, "t1": t1, "channels": names})
+        head = {k: res[k] for k in ("names", "units", "fs", "t0", "n", "channels", "duration_s")}
+        return head, payload
+
     # -- routing --
     def api(self, path: str, q: dict) -> tuple:
         """(status, content type, body bytes) for /api/<path>."""
@@ -229,6 +270,9 @@ class App:
             return self._json(self.models())
         if path == "model/run":
             return self._json(self.model_run(q))
+        if path == "samples":
+            head, payload = self.samples(q)
+            return 200, "application/octet-stream", tiles.encode(head, np.frombuffer(payload, "<f4"))
         if path == "recordings":
             entry = self.entry(q.get("ds"))
             try:
@@ -251,6 +295,12 @@ class App:
     @staticmethod
     def _json(obj, status: int = 200) -> tuple:
         return status, "application/json", json.dumps(_clean(obj), separators=(",", ":")).encode("utf-8")
+
+    def runtime_file(self, path: str) -> tuple:
+        rel = unquote(path)
+        data = self.runtime.get(rel)
+        ctype = MIME.get(Path(rel).suffix.lower(), "application/octet-stream")
+        return 200, ctype, data
 
     def static(self, path: str) -> tuple | None:
         rel = unquote(path).lstrip("/") or "index.html"
@@ -282,6 +332,8 @@ def make_handler(app: App):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache" if store else "no-store")
+            for k, v in ISOLATION_HEADERS:
+                self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -296,6 +348,9 @@ def make_handler(app: App):
                     q = {k: v[-1] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
                     status, ctype, body = app.api(u.path[len("/api/"):].strip("/"), q)
                     self._send(status, ctype, body, store=False)
+                    return
+                if u.path.startswith("/runtime/"):
+                    self._send(*app.runtime_file(u.path[len("/runtime/"):]))
                     return
                 r = app.static(u.path)
                 if r is None:

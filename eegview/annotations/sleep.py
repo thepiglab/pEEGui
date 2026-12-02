@@ -66,7 +66,9 @@ def hmc(entry: dict, rec) -> list:
 
 
 SLEEP_EDF = {"sleep stage w": "W", "sleep stage 1": "N1", "sleep stage 2": "N2", "sleep stage 3": "N3",
-             "sleep stage 4": "N3", "sleep stage r": "R", "sleep stage ?": "?", "movement time": "?"}
+             "sleep stage 4": "N3", "sleep stage r": "R", "sleep stage ?": "?", "movement time": "?",
+             # AASM labels, as HMC's EDF+ scoring files write them
+             "sleep stage n1": "N1", "sleep stage n2": "N2", "sleep stage n3": "N3"}
 
 
 @adapter("sleep-edf")

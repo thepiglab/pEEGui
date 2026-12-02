@@ -672,3 +672,84 @@ html.resizing .panel, .booting .panel { transition: none; }
 /* Five tabs fit a 280 px panel: less padding inside each tab when the bar is narrow. */
 .tabs-wrap { container-type: inline-size; }
 @container (max-width: 268px) { .tab { padding: 0 4px; } }
+
+/* ------------------------------------------------------------------ predictions (the Model tab) */
+.sec-predict .pad { padding-top: 8px; }
+.pd-enc { margin-bottom: 2px; }
+.pd-enc .ds-where { font-family: var(--font-mono); font-size: 11.5px; }
+.pd-line { font-size: 12px; line-height: 18px; color: var(--c-muted); margin: 0; }
+.pd-line .tbtn { font-size: 12px; }
+.pd-disc { font-size: 11.5px; line-height: 16px; color: var(--c-faint); margin-top: 2px; }
+.pd-tasks { display: flex; flex-direction: column; margin: 0 -4px; }
+.pd-task { display: grid; grid-template-columns: 16px 10px minmax(0, 1fr) auto; column-gap: 8px; align-items: center;
+  height: var(--row); padding: 0 4px; border: 0; border-radius: 6px; background: none; text-align: left; font-size: 13px; color: var(--c-ink); }
+.pd-task:hover { background: var(--c-hover); }
+.pd-task .cr-check { margin: 0 1px; }
+.pd-task[aria-checked="true"] .cr-check { background: var(--c-ink); box-shadow: none; color: var(--c-plot); }
+.pd-sw { width: 10px; height: 10px; border-radius: 2px; display: grid; grid-auto-flow: column; overflow: hidden; }
+.pd-sw i { display: block; }
+.pd-task .pd-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-task .pd-meta { font-size: 11.5px; color: var(--c-faint); font-family: var(--font-mono); white-space: nowrap; }
+.pd-task[aria-disabled="true"] { cursor: default; }
+.pd-task[aria-disabled="true"]:hover { background: none; }
+.pd-task[aria-disabled="true"] .pd-name { color: var(--c-faint); }
+.pd-task[aria-disabled="true"] .cr-check { opacity: 0.45; }
+.pd-task[aria-disabled="true"] .pd-meta { font-family: var(--font-ui); }
+.pd-more { margin-top: 4px; font-size: 12px; color: var(--c-muted); line-height: 18px; text-wrap: pretty; }
+.pd-more .tbtn { font-size: 12px; }
+.pd-scope { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; align-items: baseline; margin: -3px 0 8px; }
+.pd-scope .or-opt:disabled { color: var(--c-faint); }
+.pd-run { display: flex; align-items: center; gap: 12px; }
+.pd-run .check-row { width: auto; }
+.pd-prog { position: relative; height: 2px; margin-top: 10px; background: var(--c-line); border-radius: 1px; overflow: hidden; }
+.pd-prog i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--c-ink); transition: width 240ms var(--ease); }
+.pd-status { margin-top: 6px; font-size: 11.5px; line-height: 16px; color: var(--c-muted); font-variant-numeric: tabular-nums; }
+.pd-status .tbtn { font-size: 11.5px; }
+.pd-status .tbtn.pd-lic { color: var(--c-muted); text-decoration: underline; text-underline-offset: 2px; }
+.pd-bars { display: grid; grid-template-columns: 8px auto minmax(40px, 1fr) 34px; column-gap: 8px; align-items: center; }
+.pd-bar-row { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; height: 22px; font-size: 12.5px; }
+.pd-bar-row .dot { width: 8px; height: 8px; border-radius: 2px; }
+.pd-bar-row .lbl { color: var(--c-muted); white-space: nowrap; }
+.pd-bar-row.top .lbl { color: var(--c-ink); }
+.pd-bar { position: relative; height: 12px; }
+.pd-bar::before { content: ""; position: absolute; left: 0; right: 0; top: 5.5px; height: 1px; background: var(--c-line); }
+.pd-bar i { position: absolute; left: 0; top: 4px; height: 4px; border-radius: 0 1px 1px 0; }
+.pd-bar b { position: absolute; top: 1px; bottom: 1px; width: 1px; background: var(--c-faint); }
+.pd-num { text-align: right; font-variant-numeric: tabular-nums; }
+.pd-head { display: flex; align-items: baseline; justify-content: space-between; height: 24px; font-size: 12.5px; margin-top: 6px; }
+.pd-head:first-child { margin-top: 0; }
+.pd-head .x { font-size: 11.5px; color: var(--c-muted); }
+.pd-head .x.differ { color: var(--c-ink); }
+.pd-agree { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; margin: 0; }
+.pd-agree dt { color: var(--c-muted); font-size: 12.5px; line-height: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-agree dd { margin: 0; line-height: 26px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pd-agree dd span { color: var(--c-muted); }
+.pd-key { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 11.5px; color: var(--c-muted); }
+.pd-key span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.pd-key i { display: block; width: 14px; height: 9px; }
+.pd-key .k-model { background: var(--pd-c, var(--a1)); opacity: 0.9; border-radius: 1px; }
+.pd-key .k-expert { box-shadow: inset 0 0 0 1px var(--c-muted); border-radius: 1px; }
+.pd-key .k-differ { height: 2px; background: var(--c-ink); }
+.pd-foot { margin-top: 16px; }
+.pd-empty p { margin: 0 0 10px; font-size: 12.5px; line-height: 1.45; color: var(--c-muted); text-wrap: pretty; }
+.pd-empty p.lead { color: var(--c-ink); font-size: 13px; }
+.pd-dl { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.pd-need { display: flex; gap: 14px; align-items: center; margin: 4px 0 8px; }
+.pd-need canvas { width: 96px; height: 96px; flex: none; }
+.pd-need div { font-size: 12px; line-height: 1.45; color: var(--c-muted); }
+.pd-err::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--c-error); margin-right: 6px; vertical-align: 1px; }
+/* (not in the mockup) the mark row, the "Why" and licence popovers, the lab's token overlay as the last section */
+.pd-mark.opt-row { grid-template-columns: auto 1fr; padding: 2px 0 4px; column-gap: 12px; }
+.pd-why { padding: 10px 12px; }
+.pd-why p { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--c-muted); }
+.pd-why p:last-child { margin-bottom: 0; }
+.pd-why a { color: var(--c-ink); }
+.pd-encmenu .menu-group .opt-row { grid-template-columns: 80px 1fr; }
+.pd-tokens .sec-model .pad { padding: 0; }
+.pd-tokens:empty { display: none; }
+.pd-tokens > .sec-head { margin-top: 20px; }
+.sec-predict .pad > div > .sec-head:first-child { margin-top: 16px; }
+.sec-predict .pd-empty:not(.hidden) + .pd-top { margin-top: 0; }
+.pd-encmenu a.mi { color: var(--c-ink); text-decoration: none; }
+.pd-part { display: contents; }
+.sec-predict .pd-part > .sec-head:first-child { margin-top: 16px; }

@@ -20,6 +20,7 @@ import { buildSections } from './sections.js';
 import { bindCanvas } from './interact.js';
 import { TrendStore, TREND_ROWS, trendChoice, encodeTrendChoice, trendRow, trendReadout } from './trends.js';
 import { TREND_GAP, navT } from './layout.js';
+import { PINNED, normConcept } from './predict.js';
 
 const COMPACT_MQ = '(max-width: 700px)';
 const DEFAULT_SPAN = 10;
@@ -159,25 +160,39 @@ function render(now) {
   for (const tr of app.ann.tracks) laneTargets.set('ann:' + tr.id, app.ann.laneTracks.includes(tr) ? laneHeight(tr, app.compact) : 0);
   if (app.model && app.rec && modelLaneOn()) laneTargets.set('model', 16);
   else if (app.laneAnim.has('model')) laneTargets.set('model', 0);
+  // Model lanes (predictions): a header row, then one lane per head shown, under the annotation lanes.
+  const predLanes = app.pred && app.rec ? app.pred.laneTargets() : [];
+  predOrder = new Map(predLanes.map(([id], i) => [id, i]));
+  for (const [id, hgt] of predLanes) laneTargets.set(id, hgt);
+  for (const k of app.laneAnim.keys()) if (k.startsWith('pred') && !laneTargets.has(k)) laneTargets.set(k, 0);
   if (easeMap(app.laneAnim, laneTargets, dt)) animating = true;
   const lanes = [];
   for (const [id, hgt] of app.laneAnim) if (hgt > 0.5) lanes.push({ id, h: hgt });
-  lanes.sort((a, b) => (a.id === 'model') - (b.id === 'model') || laneOrder(a.id) - laneOrder(b.id));
+  lanes.sort((a, b) => laneOrder(a.id) - laneOrder(b.id));
 
-  // Trend strip rows (eased heights), above the navigator.
+  // Trend strip rows (eased heights), above the navigator; prediction rows first.
   const tOn = trendsShown();
   const tch = trendChoice(app.st.tr);
+  const predRows = app.pred && app.rec && !app.compact && tch.on ? app.pred.stripTargets() : [];
+  const predFull = new Map(predRows.map(([id, hgt]) => [id, hgt + TREND_GAP]));
   const trendTargets = new Map(TREND_ROWS.map((r) => [r.id, tOn && tch.rows.has(r.id) ? r.h + TREND_GAP : 0]));
+  for (const [id, full] of predFull) trendTargets.set(id, full);
+  for (const k of app.trendAnim.keys()) if (k.startsWith('pred:') && !trendTargets.has(k)) trendTargets.set(k, 0);
   if (app.compact) app.trendAnim.clear();   // phone width: no strip, not even closing
   if (easeMap(app.trendAnim, trendTargets, dt)) animating = true;
-  const trendRows = TREND_ROWS.filter((r) => (app.trendAnim.get(r.id) || 0) > 0.5)
-    .map((r) => ({ id: r.id, h: app.trendAnim.get(r.id), full: r.h + TREND_GAP }));
+  const predIds = [...app.trendAnim.keys()].filter((k) => k.startsWith('pred:') && app.trendAnim.get(k) > 0.5)
+    .sort((a, b) => (predOrder.get(a) ?? 99) - (predOrder.get(b) ?? 99));
+  const trendRows = [
+    ...predIds.map((id) => ({ id, h: app.trendAnim.get(id), full: predFull.get(id) || app.trendAnim.get(id) })),
+    ...TREND_ROWS.filter((r) => (app.trendAnim.get(r.id) || 0) > 0.5).map((r) => ({ id: r.id, h: app.trendAnim.get(r.id), full: r.h + TREND_GAP })),
+  ];
 
   const L = computeLayout({
     trendRows,
     width: cssW, height: cssH, dpr, compact: app.compact,
     gutterW: gutterWidth(ctx, chans, [
       ...app.ann.laneTracks.map((t) => t.name), ...(modelLaneOn() && app.model ? ['Model'] : []),
+      ...(app.pred && app.rec ? app.pred.laneNames() : []),
       ...(tOn ? TREND_ROWS.filter((r) => tch.rows.has(r.id)).map((r) => r.label) : []),
     ]),
     rowWeights: chans.map((c) => app.rowAnim.get(c.name) ?? 1), lanes,
@@ -222,6 +237,11 @@ function render(now) {
   // Annotation bands beneath the traces.
   if (rec) P.drawBands(ctx, L, v, pal, app.ann);
   if (rec && app.sel) P.drawSelectionBand(ctx, L, v, pal, app.sel);
+  // The hovered (or pinned) model window, banded through the traces.
+  const pscene = rec && app.pred ? app.pred.scene(now) : null;
+  app.pscene = pscene;
+  const hwin = pscene ? app.pred.hoverWindow() : null;
+  if (hwin) P.drawWindowBand(ctx, L, v, pal, hwin.t0, hwin.t1);
 
   // Model overlay inside rows (token lines, cut ticks, heat strips).
   const mscene = rec && app.model ? modelScene(now, rowNames) : null;
@@ -260,6 +280,7 @@ function render(now) {
   P.drawFrame(ctx, L, pal);
   if (rec && app.sel) P.drawSelection(ctx, L, v, pal, app.sel, selectionText());
   if (rec) P.drawAnnotationLanes(ctx, L, v, pal, app.ann, app.hover.ann);
+  if (pscene && P.drawPredictionLanes(ctx, L, v, pal, pscene)) animating = true;
   if (mscene) { P.drawModelLane(ctx, L, v, pal, mscene); if (app.runner.busy) animating = true; }
 
   // Gutter labels and the scale bar.
@@ -276,6 +297,11 @@ function render(now) {
   // Cursor: hairline and chip.
   const ct = cursorTime();
   if (rec && ct != null && ct >= 0 && ct <= duration) P.drawCursor(ctx, L, v, pal, ct, cursorText(ct));
+  // A short message in place of the chip (".", "," at the end of what has been read).
+  if (rec && app.flash && now < app.flash.until) {
+    P.drawChip(ctx, L, pal, (L.plot.x0 + L.plot.x1) / 2, L.traces.y0 + 2, app.flash.text, L.plot.x0, L.plot.x1, { style: 'soft', centre: true });
+    animating = true;
+  } else if (app.flash) app.flash = null;
 
   // State in the URL, and follow-view model runs.
   if (rec) {
@@ -285,6 +311,7 @@ function render(now) {
   }
   if (app.model && app.st.mf && !app.view.moving) followRun();
   if (app.sections.measuresFrame) app.sections.measuresFrame();   // the Measures tab follows the view
+  if (app.sections.predictFrame) app.sections.predictFrame();     // the Model tab follows the cursor and the view
   return animating;
 }
 
@@ -314,7 +341,11 @@ function gutterWidth(ctx, chans, names = []) {
   return gutterMemo.w;
 }
 
+let predOrder = new Map();
 function laneOrder(id) {
+  if (id === 'model') return 2000;
+  if (id === 'pred') return 1000;
+  if (id.startsWith('pred:')) return 1001 + (predOrder.get(id) ?? 50);
   const i = app.ann.tracks.findIndex((t) => 'ann:' + t.id === id);
   return i < 0 ? 999 : i;
 }
@@ -487,7 +518,9 @@ function cursorText(t) {
   }
   const tol = (4 / L.plot.w) * v.span;
   const labels = [];
+  const compared = app.pred ? app.pred.comparedTracks(t) : new Set();   // said once, as "expert ..." in the model part
   for (const tr of app.ann.laneTracks) {
+    if (compared.has(tr)) continue;
     for (const it of itemsAt(tr, t, tol)) {
       if (!app.ann.isOn(tr, it.label)) continue;
       if (tr.kind === 'votes') labels.push(voteShares(tr, it).map((s) => `${s.label} ${s.count}`).join(' '));
@@ -496,6 +529,7 @@ function cursorText(t) {
     }
   }
   parts.push(...labels);
+  if (app.pred) parts.push(...app.pred.cursorPart(t));
   if (app.model && modelLaneOn()) {
     const off = app.st.mo || 0;
     const tk = tokenAt(t, app.model, off, app.rec.duration_s);
@@ -601,13 +635,14 @@ function renderTrends(ctx, L, v, pal, duration, now, on) {
   const message = set && set.unavailable ? { text: `Trends unavailable \u00b7 ${set.unavailable}`, retry: false }
     : set && set.error ? { text: 'Trends unavailable', retry: true } : null;
   const hover = app.trendHover;
-  const r = P.drawTrends(ctx, L, v, pal, duration, { set, now, hover, page: app.navHandle, makeCanvas, message });
+  const r = P.drawTrends(ctx, L, v, pal, duration, { set, now, hover, page: app.navHandle, makeCanvas, message, pred: app.pscene });
   app.trendRetry = r.retry;
   app.trendLabelX = r.labelX;
   if (hover && hover.x >= L.trends.x0 && hover.x <= L.trends.x1) {
     const t = clamp(navT(L, duration, hover.x), 0, duration);
     const parts = [formatHMS(t, 0)];
-    if (set) parts.push(...trendReadout(set, Math.min(set.n - 1, Math.floor(t / set.epoch)), hover.id, hover.fy));
+    if (P.isPredRow(hover.id)) parts.push(...app.pred.stripChip(t));
+    else if (set) parts.push(...trendReadout(set, Math.min(set.n - 1, Math.floor(t / set.epoch)), hover.id, hover.fy));
     P.drawChip(ctx, L, pal, hover.x, L.trends.y0 - P.chipHeight(L) - 6, parts.join(' \u00b7 '), L.trends.x0, L.trends.x1);
   }
   return r.animating;
@@ -636,6 +671,7 @@ function fmtVal(x) {
 // URL hash
 
 const writeHash = throttle(() => {
+  if (app.pred) app.pred.toHash(app.st);
   const h = encodeState(app.st);
   if (('#' + h) !== location.hash && !(h === '' && location.hash === '')) {
     history.replaceState(null, '', h ? '#' + h : location.pathname + location.search);
@@ -725,6 +761,7 @@ app.openRecording = async function openRecording(item, { restore = false } = {})
   app.cursor = { kind: null, x: null, t: null, y: null };
   app.sel = null; app.trendHover = null;
   app.trendStore.close();
+  if (app.pred) app.pred.onRecording();
   app.st.rec = item.id;
   app.sections.setRecordingTitle();
   app.sections.setActiveRecording(item.id);
@@ -770,9 +807,14 @@ app.openRecording = async function openRecording(item, { restore = false } = {})
   saveHash();
   invalidate();
   loadAnnotations(ds, info.id, ctl.signal);
+  if (app.pred) app.pred.afterOpen();
 };
 
 async function loadAnnotations(ds, rec, signal) {
+  app.annLoading = true;
+  try { return await loadAnnotationsImpl(ds, rec, signal); } finally { app.sections.refreshPredict && app.sections.refreshPredict(); }
+}
+async function loadAnnotationsImpl(ds, rec, signal) {
   app.annLoading = true;
   let r;
   try {
@@ -795,7 +837,8 @@ async function loadAnnotations(ds, rec, signal) {
 }
 
 function applyAnnotationColors() {
-  app.ann.colors = assignColors(app.ann.tracks, app.pal.annot, app.pal.stage);
+  // Concepts the models also name (seizure, LPD, ...) keep one colour in the expert's lanes and the model's.
+  app.ann.colors = assignColors(app.ann.tracks, app.pal.annot, app.pal.stage, PINNED, normConcept);
 }
 
 /** Lane / on-traces / per-label switches from the state. Default: on traces for all kinds but stages. */
@@ -815,8 +858,10 @@ app.applyTrackVisibility = () => { applyTrackVisibility(); saveHash(); invalidat
 // ---------------------------------------------------------------------------
 // Actions used by the UI and the keyboard
 
-app.setMontage = (id) => { app.montageId = id; app.st.m = id; saveHash(); app.sections.refreshChannels(); app.sections.refreshDisplay(); invalidate(); };
-app.setFilter = (k, val) => { app.st[k] = +val; saveHash(); app.sections.refreshDisplay(); invalidate(); };
+app.setMontage = (id) => { app.montageId = id; app.st.m = id; saveHash(); app.sections.refreshChannels(); app.sections.refreshDisplay(); if (app.pred) app.pred.onDisplayChange(); invalidate(); };
+app.setFilter = (k, val) => { app.st[k] = +val; saveHash(); app.sections.refreshDisplay(); if (app.pred) app.pred.onDisplayChange(); invalidate(); };
+/** A short message where the cursor chip goes, for a moment. */
+app.flashChip = (text, ms = 1800) => { app.flash = { text, until: performance.now() + ms }; invalidate(); };
 app.setSens = (val) => { app.st.sens = val; app.st.sensSet = true; saveHash(); app.sections.refreshDisplay(); invalidate(); };
 app.stepSens = (dir) => app.setSens(stepSens(app.st.sens, dir));
 app.setPolarity = (neg) => { app.st.neg = !!neg; saveHash(); app.sections.refreshDisplay(); invalidate(); };
@@ -1010,6 +1055,7 @@ function init() {
     // A hash without a sensitivity keeps the one chosen for this recording when it opened.
     if (sameRec && !st.sensSet) st.sens = app.st.sens;
     app.st = st;
+    if (app.pred) app.pred.fromHash(st);
     if (!sameRec) { app.wanted = { t: st.t, s: st.s }; app.rec = null; boot(); return; }
     if (st.m && app.rec.montages.some((m) => m.id === st.m && m.available)) app.montageId = st.m;
     if (st.t != null && st.s != null) app.view.set(st.t, st.s, 'tween', { ms: 420 });

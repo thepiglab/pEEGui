@@ -48,6 +48,26 @@ export function parseTile(buffer) {
   };
 }
 
+/**
+ * Parse a /api/samples reply: the same framing as a tile, with the header {names, units, fs, t0, n, channels,
+ * duration_s} and float32 [channels, n] as-recorded samples. Returns {header, data}.
+ */
+export function parseSamples(buffer) {
+  if (!(buffer instanceof ArrayBuffer)) { const v = buffer; buffer = v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength); }
+  if (buffer.byteLength < 4) throw new Error('samples reply too short');
+  const dv = new DataView(buffer);
+  const n = dv.getUint32(0, true);
+  if (4 + n > buffer.byteLength) throw new Error('samples header length past the end of the reply');
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, n)));
+  const start = Math.ceil((4 + n) / 4) * 4;
+  const count = (header.channels | 0) * (header.n | 0);
+  if (start + count * 4 > buffer.byteLength) throw new Error('samples reply is shorter than its header says');
+  let data;
+  if (littleEndianHost) data = new Float32Array(buffer, start, count);
+  else { data = new Float32Array(count); for (let i = 0; i < count; i++) data[i] = dv.getFloat32(start + 4 * i, true); }
+  return { header, data };
+}
+
 const littleEndianHost = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 /** Query string from an object, skipping null/undefined. */
@@ -91,6 +111,17 @@ export function createApi(base = '', fetchImpl = (...a) => fetch(...a)) {
     modelRun: (ds, rec, model, t0, signal) => getJson('/api/model/run', { ds, rec, model, t0 }, signal),
     measures: (ds, rec, t0, t1, signal) => getJson('/api/measures', { ds, rec, t0: +(+t0).toFixed(3), t1: +(+t1).toFixed(3) }, signal),
     trends: (ds, rec, epoch, e0, e1, signal) => getJson('/api/trends', { ds, rec, epoch, e0, e1 }, signal),
+    async samples(p, signal) {
+      let res;
+      try {
+        res = await fetchImpl(`${base}/api/samples?` + qs({ ds: p.ds, rec: p.rec, t0: +(+p.t0).toFixed(4), t1: +(+p.t1).toFixed(4), channels: p.channels.join(',') }), { signal });
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        throw new ApiError(0, 'The viewer service is not reachable. Is the peegui server still running?');
+      }
+      if (!res.ok) throw await errorFrom(res);
+      return parseSamples(await res.arrayBuffer());
+    },
     async tile(p, signal) {
       let res;
       try {

@@ -18,6 +18,12 @@ channels and the file's own unit otherwise.
 Every `/api/` reply carries `Cache-Control: no-store` (the browser keeps no signal or annotation on disk); the page's
 static files carry `no-cache`.
 
+Every reply (page, `/api/`, `/runtime/`) also carries `Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`, so the page is
+cross-origin isolated and the models' WebAssembly runtime can use threads (`SharedArrayBuffer`). Everything the page
+loads is same-origin; its only outside requests are the model files it fetches from `huggingface.co` with CORS
+(predictions, below).
+
 Errors are `{"error": "<message>"}` with status 400 (bad request), 404 (unknown dataset or recording) or 503 (remote
 host unreachable; the message says what to do, e.g. "ssh connection to <host> is not open: run `ssh <host>` in a
 terminal"). Also possible: 503 when the remote worker died (the message has the end of its stderr), 504 when a
@@ -162,6 +168,64 @@ drop the padding, reduce to bins.
   free-text comment) and `channels` (every electrode named; `channel` is the first) for NMT-Events, `label_id`
   (HMS). `stages` tracks list labels `W, R, N1, N2, N3` (plus `?` for unscored or movement
   epochs when present). A sidecar that cannot be parsed gives a line in `notes`, not an error.
+
+### `/api/samples?ds=ID&rec=RID&t0=100&t1=140&channels=A,B,...`
+
+The as-recorded samples of named channels over `[t0, t1)` (clipped to the recording): no montage, no filter, at the
+recording's base rate, microvolts for EEG channels. The page's predictions condition them themselves (below).
+`channels` are recorded labels, comma separated (a duplicated label gives its first channel). Remote datasets are
+read through the worker (op `raw`).
+
+Reply (`application/octet-stream`), framed like a tile:
+
+```
+uint32 LE   n = length of the JSON header in bytes
+n bytes     JSON: {"names": ["EEG Fp1-REF", ...], "units": ["uV", ...], "fs": 256.0, "t0": 100.0, "n": 10240,
+                   "channels": 2, "duration_s": 3600.0}
+padding     zero bytes up to the next multiple of 4
+float32 LE  [channels, n]
+```
+
+`t0` is the time of the first sample (the first at or after the asked `t0`). Limits: at most 900 s, 256 channels and
+2^24 sample values per request (400 otherwise); an unknown channel is a 400.
+
+### `/runtime/<build>/<file>`
+
+The encoders' WebAssembly runtime (`eegview/runtime.py`), served from this origin because worker scripts must be
+same-origin and the multi-threaded builds start their thread pool from files next to the glue. The files are published
+in the public Hugging Face Space `mkieffer/eeg-encoder-demo` under `pkg/`; the server fetches each one once, at the
+commit pinned in `runtime.py`, checks it against the SHA-256 pinned there, keeps it in
+`$EEGVIEW_CACHE/runtime/<commit>/` (default `~/.cache/eegview/runtime/<commit>/`) and serves it from there. Only the
+pinned files can be asked for (404 otherwise); a file that does not match its SHA-256 is refused (502) and not kept.
+
+| Build | Files | Used when |
+|---|---|---|
+| `mt-relaxed`, `mt` | `eegfm_wasm.js`, `eegfm_wasm_bg.wasm`, `snippets/eegfm-wasm-2281b387ced82fc5/js/pool.js` | cross-origin isolated (threads), relaxed SIMD or not |
+| `relaxed`, `simd`, `base` | `eegfm_wasm.js`, `eegfm_wasm_bg.wasm` | one thread; SIMD with or without fused multiply-add; no SIMD |
+
+### Predictions (in the page)
+
+The Model tab runs the encoders in a Web Worker (`js/predict-worker.js`); nothing about them goes through this server
+except the runtime above and the samples of the windows read.
+
+- **Registry** (`js/predict-registry.js`): four encoders (Hugging Face model repos at pinned commits, file sizes and
+  SHA-256 of the int8 and float16 bundles) and thirteen heads (classes, window length, the channels each reads, in
+  order). Heads of three encoders come from the Space at its pinned commit (`assets/m/<model>/heads/<task>.json`), the
+  40k encoder's from its own repo (`heads/<task>.json`); each is checked against its pinned SHA-256. The registry holds
+  no scores, and a head's `scores` block is dropped when it is parsed.
+- **Downloads**: the bundle is fetched from `https://huggingface.co/<repo>/resolve/<commit>/<file>` (CORS; the LFS
+  redirect to the CDN allows any origin) in 8 MB range requests, each kept in Cache Storage (`peegui-models-v1`), so a
+  download resumes after a reload and a downloaded encoder loads without the network. The SHA-256 is computed while
+  the bundle streams into the runtime; a mismatch deletes the parts.
+- **Input**: per head, its channels as recorded (a bipolar pair a referential recording lacks is the difference of its
+  two electrodes; `<unk>` slots are zeros), a span of whole windows plus 6 s either side read from `/api/samples`,
+  conditioned by the runtime's `preprocess()` (notch at the dataset's `line_freq`, else 60 Hz, and its harmonics;
+  0.3–75 Hz; 200 Hz; units of 100 µV), then cut into windows. The montage and filters on screen do not enter.
+- **Windows**: View and Selection runs read windows every 2, 5 or 10 s (times window / 10), the finest that keeps at
+  most 24 per window length; a Recording run reads every window end to end, nearest the view first. One encoder pass
+  per window feeds every head with the same window length and channels; heads are applied in the page.
+- **Hash keys**: `pe` (encoder, `.f16` for full precision), `ph` (heads shown), `pm` (marks other than 0.5, `head:0.7`),
+  `ps` (heads without a strip row).
 
 ### `/api/models`
 
@@ -342,7 +406,7 @@ Request JSON: `{"id": 7, "op": "tile", "dataset": {<the dataset's registry entry
 Reply JSON: `{"id": 7, "ok": true, "result": {...}}` or `{"id": 7, "ok": false, "error": "...", "status": 404}`,
 with the binary body (tile bytes, raw window samples) as the payload. Replies may arrive out of order.
 Ops: `ping`, `recordings`, `recording`, `tile`, `annotations`, `raw` (float32 `[channels, samples]` of named
-channels for a span, used by the model overlay), `listing`, `page_info`, `measures` and `trends` (args and replies as
+channels for a span, used by `/api/samples` and the model overlay), `listing`, `page_info`, `measures` and `trends` (args and replies as
 the HTTP endpoints without `ds`; no payload). The local server keeps remote `tile`, `recording`, `annotations`,
 `measures` and `trends` replies in memory. `listing` (args: `refresh`) replies
 `{"total", "elapsed_s", "encoding": "zlib-json"}` with the payload zlib-compressed JSON `{"version": 1, "items":

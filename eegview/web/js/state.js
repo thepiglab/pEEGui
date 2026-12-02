@@ -1,6 +1,7 @@
 // Page state <-> URL hash. Pure encode/decode; main.js writes it with history.replaceState.
 
 import { SENS_DEFAULT, SENS_STEPS } from './util.js';
+import { encodePredict, decodePredict } from './predict.js';
 
 export const HP_OPTIONS = [0, 0.1, 0.3, 0.5, 1, 5];
 export const LP_OPTIONS = [0, 15, 30, 40, 70, 100];
@@ -12,6 +13,8 @@ export const DEFAULTS = Object.freeze({
   hide: [], lanesOff: [], onTraces: null, labelsOff: [],
   model: '', mw: false, mt: false, mf: false, mo: 0, mp: false,
   tr: null,   // trend strip rows (trends.js trendChoice): null = defaults, else letters, '-' first when hidden
+  // predictions (predict.js): encoder and precision, heads shown, marks other than 0.5, heads without a strip row
+  pe: '', pp: 'int8', ph: [], pm: {}, ps: [], predictSet: false,
 });
 
 // onTraces is null until the user changes it (then the page's per-kind defaults no longer apply).
@@ -46,6 +49,7 @@ export function encodeState(st) {
   if (st.mp) add('mp', '1');
   if (st.mo) add('mo', fmtNum(st.mo, 4));
   if (st.tr != null && /^-?[a-z]*$/.test(st.tr)) add('tr', st.tr);
+  for (const [k, v] of encodePredict(st)) add(k, v);
   return p.join('&');
 }
 
@@ -61,7 +65,7 @@ function pick(v, options, dflt) {
 
 /** Hash string (with or without '#') -> full state with defaults filled in. Invalid values fall back. */
 export function decodeState(hash) {
-  const st = { ...DEFAULTS, hide: [], lanesOff: [], onTraces: null, labelsOff: [] };
+  const st = { ...DEFAULTS, hide: [], lanesOff: [], onTraces: null, labelsOff: [], ph: [], pm: {}, ps: [] };
   const h = String(hash || '').replace(/^#/, '');
   if (!h) return st;
   const raw = {};
@@ -93,5 +97,7 @@ export function decodeState(hash) {
   st.mp = raw.mp === '1';
   st.mo = num(raw.mo, (x) => x >= 0) ?? 0;
   st.tr = raw.tr !== undefined && /^-?[a-z]*$/.test(raw.tr) ? raw.tr : null;
+  Object.assign(st, decodePredict(raw));
+  st.predictSet = raw.pe !== undefined || raw.ph !== undefined;   // a link that names predictions wins over storage
   return st;
 }

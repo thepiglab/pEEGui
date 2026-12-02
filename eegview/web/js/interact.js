@@ -3,7 +3,7 @@
 // shift-drag measurement selection.
 
 import { hitRegion, tOf, xOf, navT } from './layout.js';
-import { hitAnnotation, hitModelWindow } from './plot.js';
+import { hitAnnotation, hitModelWindow, hitPrediction, isPredRow } from './plot.js';
 import { clamp } from './util.js';
 
 const TAP_SLOP = { mouse: 4, pen: 6, touch: 8 };
@@ -61,11 +61,14 @@ export function bindCanvas(app) {
     const hit = hitRegion(L, p.x, p.y);
     app.trendHover = trendHoverAt(p, hit);
     // The strip's row names explain themselves in a tooltip.
-    const tip = hit.region === 'trends' && app.trendLabelX && p.x <= app.trendLabelX && app.trendTip ? app.trendTip(hit.id) : '';
+    let tip = hit.region === 'trends' && app.trendLabelX && p.x <= app.trendLabelX && app.trendTip && !isPredRow(hit.id) ? app.trendTip(hit.id) : '';
+    // A model lane's name explains which head and which encoder drew it.
+    if (app.pred && ((hit.region === 'lane-label' && isPredRow(hit.id)) || (hit.region === 'trends' && isPredRow(hit.id) && p.x < L.trends.x0))) tip = app.pred.laneTip(hit.id);
     if (canvas.title !== tip) canvas.title = tip;
     const row = hit.region === 'gutter' ? hit.row : -1;
     const ann = hit.region === 'lane' ? hitAnnotation(L, app.view.disp, app.ann, p.x, p.y) : null;
     const modelCell = hit.region === 'lane' && hit.id === 'model';
+    const predCell = hit.region === 'lane' && isPredRow(hit.id);
     if (row !== app.hover.row || (ann && ann.item) !== (app.hover.ann && app.hover.ann.item)) {
       app.hover = { row, ann };
     }
@@ -76,7 +79,7 @@ export function bindCanvas(app) {
       cur = r && p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1 ? 'pointer'
         : app.navHandle && p.x > app.navHandle.hx0 && p.x < app.navHandle.hx1 ? 'grab' : 'pointer';
     } else if (hit.region === 'plot' && selEdgeAt(p.x) >= 0) cur = 'ew-resize';
-    else if (row >= 0 || ann || (modelCell && app.model && app.model.weights)) cur = 'pointer';
+    else if (row >= 0 || ann || predCell || (modelCell && app.model && app.model.weights)) cur = 'pointer';
     else if (hit.region === 'gutter') cur = 'default';
     canvas.style.cursor = cur;
   }
@@ -292,7 +295,12 @@ export function bindCanvas(app) {
       g = null;
       if (hit.region === 'gutter' && hit.row >= 0) { app.solo(hit.row); return; }
       if (type === 'mouse' && hit.region === 'plot' && app.sel) { clearSel(); return; }
+      if (type === 'mouse' && hit.region === 'plot' && app.pred && app.pred.unpin()) return;   // a click elsewhere unpins
       if (hit.region === 'lane') {
+        if (isPredRow(hit.id) && app.pred) {
+          app.pred.clickLane(hitPrediction(L, app.view.disp, app.pscene, p.x, p.y));
+          return;
+        }
         if (hit.id === 'model' && app.model) {
           const w = hitModelWindow(L, app.view.disp, { model: app.model, offset: app.st.mo || 0, duration: app.rec.duration_s }, p.x);
           if (w) app.runWindow(w);
@@ -380,7 +388,8 @@ export function bindCanvas(app) {
     if (e.key === 'Escape') {
       const open = app.ui.sheet.isOpen || app.ui.popover.isOpen;
       app.ui.sheet.close(); app.ui.popover.close();
-      if (!open) clearSel();
+      // Unpin a model window first; a second Esc clears the selection. It never stops a job.
+      if (!open && !(app.pred && app.pred.unpin())) clearSel();
       return;
     }
     if (!app.rec || e.altKey || e.ctrlKey || e.metaKey) return;
@@ -400,6 +409,9 @@ export function bindCanvas(app) {
     else if (k === ']') app.stepAnnotation(1);
     else if (k === '[') app.stepAnnotation(-1);
     else if (k === '?') app.showShortcuts();
+    else if (k === '.' && app.pred) app.pred.step(1);
+    else if (k === ',' && app.pred) app.pred.step(-1);
+    else if ((k === 'r' || k === 'R') && app.pred) app.pred.run('view');
     else handled = false;
     if (handled) e.preventDefault();
   });

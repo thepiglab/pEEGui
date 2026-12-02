@@ -24,6 +24,7 @@ Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordin
 | **Trends** | spectrogram per hemisphere · alpha/delta · asymmetry, over the whole recording |
 | **Measuring** | shift-drag: duration, frequency, peak-to-peak |
 | **Remote data** | reads a slice at a time over an ssh connection you opened |
+| **Predictions** | research EEG models in the browser: seizure, ICU patterns, sleep stage and more, as lanes under the expert's labels |
 | **Model overlay** | optional: token boundaries of the lab's EEG models (needs their `eegfm` package and PyTorch; hidden otherwise) |
 
 ### Scroll, and the measures follow
@@ -89,6 +90,24 @@ on screen. Full definitions: [API.md](API.md#quantitative-eeg-definitions-apimea
 
 Built from referential electrodes or from recorded bipolar chains, whichever the file has.
 
+## Predictions
+
+The Model tab runs the lab's public EEG encoders in this browser. Research models. Not for clinical use.
+
+| | |
+|---|---|
+| Encoders | XL clinical, XL, 110M, XL clinical 40k, downloaded once from Hugging Face (92 to 567 MB) and kept in this browser |
+| Heads | seizure (ICU, Siena, CHB-MIT), ICU patterns, abnormal, sleep stage, NMT events, dementia, motor imagery |
+| Runs | on the view, a selection or the whole recording (in the background, with Stop); results stream in window by window |
+| Drawn as | lanes under the expert's labels and rows of the trend strip: filled colour is the model, an outline the expert, a dark line where they differ |
+| Input | each head's own electrodes, as recorded, conditioned the model's way (notch, 0.3–75 Hz, 200 Hz), whatever the montage on screen |
+| Privacy | the recording never leaves this computer; only the model files come from Hugging Face |
+
+The encoders are released under the eegfm responsible-use licence (model card on each Hugging Face repo). The
+WebAssembly runtime comes from the public Space `mkieffer/eeg-encoder-demo` at a pinned commit: the server fetches it
+once, checks it and keeps it under `~/.cache/eegview/runtime/`. The page is served cross-origin isolated (COOP and
+COEP), so the runtime uses several threads.
+
 ## Keys
 
 | Key | | Key | |
@@ -98,6 +117,7 @@ Built from referential electrodes or from recorded bipolar chains, whichever the
 | `+` `-` | zoom | `[` `]` | previous / next annotation |
 | drag, wheel | pan | shift-drag | measure |
 | pinch, ctrl-wheel | zoom | `?` | colours and shortcuts |
+| `.` `,` | next / previous marked window | `r` | run the model on the view |
 
 ---
 
@@ -175,16 +195,19 @@ root = "/data/eeg/recordings"
 |---|---|---|---|
 | `chbmit-chb01_03.edf` | CHB-MIT Scalp EEG Database | 4 min, one seizure | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
 | `siena-PN00-1.edf` | Siena Scalp EEG Database | 2.5 min, one seizure | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
-| `sleepedf-SC4001.edf` | Sleep-EDF Database Expanded | 2 h, hypnogram | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| `hmc-SN001.edf` | HMC Sleep Staging Database | 60 min, hypnogram | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `eegmmidb-S001R04.edf` | EEG Motor Movement/Imagery Dataset | 2 min, left/right fist imagery | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| `adftd-sub-001.edf`, `adftd-sub-060.edf` | OpenNeuro ds004504 (Alzheimer's, FTD, controls) | 3 min each, group label | [CC0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `nmt-0000137.edf` | NMT-Events (Zenodo) | 4 min, 51 marked events | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
-Excerpts with the original samples unchanged. Sources, changes and citations:
+Excerpts; samples unchanged except the ADFTD files, converted from EEGLAB to 16-bit EDF. Sources, changes and citations:
 [eegview/samples/SOURCES.md](eegview/samples/SOURCES.md).
 
 ## Layout
 
 ```
 eegview/          the service: readers, montages, filters, tiles, measures, annotations, HTTP, remote worker
-eegview/web/      the page: ES modules + Canvas 2D, no build step, no outside requests
+eegview/web/      the page: ES modules + Canvas 2D, no build step; outside requests only for the model files
 eegview/samples/  public sample recordings
 tests/            pytest · tests/web: node --test
 API.md            HTTP interface and worker protocol

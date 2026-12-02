@@ -20,9 +20,27 @@ export function normStage(label) {
  * tracks (stable across tracks), and the fixed stage colours for labels of `stages` tracks.
  * palette: [hex...]; stageColors: {W, R, N1, N2, N3, other}. Returns Map label -> hex.
  */
-export function assignColors(tracks, palette, stageColors) {
+export function assignColors(tracks, palette, stageColors, pinned = null, concept = (l) => l) {
   const map = new Map();
+  // pinned: concept -> palette index, so a concept (seizure, LPD, ...) has the same hue in the expert's lanes and
+  // the model's; unpinned labels take the remaining colours in order.
+  // Only the pinned colours of concepts these tracks name are held back.
+  const reserved = new Set();
+  if (pinned) {
+    for (const tr of tracks) {
+      if (tr.kind === 'stages') continue;
+      for (const lab of [...(tr.labels || []), ...(tr.items || []).map((it) => it.label)]) {
+        const pin = pinned.get(concept(lab));
+        if (pin != null) reserved.add(pin);
+      }
+    }
+  }
   let next = 0;
+  const take = () => {
+    if (reserved.size >= palette.length) return palette[next++ % palette.length];
+    while (reserved.has(next % palette.length)) next++;
+    return palette[next++ % palette.length];
+  };
   for (const tr of tracks) {
     const labels = [...(tr.labels || [])];
     for (const it of tr.items || []) if (!labels.includes(it.label)) labels.push(it.label);
@@ -33,8 +51,8 @@ export function assignColors(tracks, palette, stageColors) {
         continue;
       }
       if (map.has(lab)) continue;
-      map.set(lab, palette[next % palette.length]);
-      next++;
+      const pin = pinned ? pinned.get(concept(lab)) : undefined;
+      map.set(lab, pin != null ? palette[pin % palette.length] : take());
     }
   }
   return map;

@@ -7,6 +7,7 @@ import { paintSpec, fmtTrend, trendRow, ASYM_CLIP } from './trends.js';
 import { itemsInRange, voteColor, voteShares, colorKey, stageRow } from './annotations.js';
 import { gridWindows, minTokenWidth, runScale, scaled } from './model.js';
 import { matchingRows, modelRowMatches } from './channels.js';
+import { passKey, modelClass, expertClass, argmax, normConcept, STAGE_ROWS } from './predict.js';
 
 // Font stacks come from the CSS custom properties --font-ui and --font-mono (main.js calls setFonts).
 let fontUi = 'system-ui, sans-serif', fontMono = 'ui-monospace, monospace';
@@ -529,8 +530,8 @@ export function drawAnnotationLanes(ctx, L, v, pal, ann, hover) {
   }
 }
 
-function laneName(ctx, L, pal, name, y) {
-  ctx.fillStyle = pal.muted;
+function laneName(ctx, L, pal, name, y, color = null) {
+  ctx.fillStyle = color || pal.muted;
   ctx.font = font(L.compact ? 8.5 : 11, 400);
   ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
   const xr = L.gutter.x1 - (L.compact ? 4 : 10);
@@ -1081,6 +1082,16 @@ export function drawTrends(ctx, L, v, pal, duration, sc) {
   for (const r of T.rows) {
     if (r.h < 1) continue;
     const k = clamp(r.h / Math.max(1, r.full - TREND_GAP), 0, 1);
+    if (isPredRow(r.id)) {
+      // A prediction row: the same painter as the model lanes, on the recording's time axis.
+      if (sc.pred) {
+        ctx.save();
+        ctx.globalAlpha = k;
+        if (paintPredictionRow(ctx, L, pal, sc.pred, r, (t) => x0 + (t / duration) * w, x0, x1, sc.makeCanvas)) out.animating = true;
+        ctx.restore();
+      }
+      continue;
+    }
     ctx.save();
     ctx.beginPath(); ctx.rect(x0, r.y0, w, r.h); ctx.clip();
     ctx.globalAlpha = k;
@@ -1097,7 +1108,7 @@ export function drawTrends(ctx, L, v, pal, duration, sc) {
   // Labels: axis values faint at the strip's left edge; row names right-aligned on the lane labels' edge where
   // the gutter leaves room after the axis values, else just after them, the same edge for every row.
   const axisFont = font(L.compact ? 8 : 9, 400, true), nameFont = font(L.compact ? 8.5 : 11, 400);
-  const axes = T.rows.map((r) => (set && r.h >= 8 ? axisLabels(set, r) : []));
+  const axes = T.rows.map((r) => (set && r.h >= 8 && !isPredRow(r.id) ? axisLabels(set, r) : []));
   ctx.font = axisFont;
   let axisW = 0;
   for (const a of axes) for (const it of a) axisW = Math.max(axisW, tabWidth(ctx, it.text));
@@ -1136,7 +1147,8 @@ export function drawTrends(ctx, L, v, pal, duration, sc) {
     ctx.save();
     ctx.globalAlpha = k * nameAlpha;
     ctx.font = nameFont; ctx.fillStyle = pal.muted; ctx.textAlign = 'right';
-    ctx.fillText(fitText2(ctx, trendRow(r.id).label, xr - 2), xr, (r.y0 + r.y1) / 2 + 0.5);
+    const name = isPredRow(r.id) ? (sc.pred ? sc.pred.nameOf(r.id) : '') : trendRow(r.id).label;
+    ctx.fillText(fitText2(ctx, name, xr - 2), xr, (r.y0 + r.y1) / 2 + 0.5);
     ctx.restore();
   });
   ctx.globalAlpha = 1;
@@ -1153,15 +1165,16 @@ export function drawTrends(ctx, L, v, pal, duration, sc) {
     ctx.fillStyle = pal.accent;
     ctx.fillRect(s.line(sc.hover.x) - s.px / 2, T.y0, s.px, L.nav.y1 - T.y0);
   }
-  // A quiet message (error with Retry, or unavailable).
-  if (sc.message) {
+  // A quiet message (error with Retry, or unavailable), over the trend rows only.
+  const trendRows = T.rows.filter((r) => !isPredRow(r.id));
+  if (sc.message && trendRows.length) {
     const m = sc.message;
     ctx.font = font(L.compact ? 10 : 11, 400);
     ctx.textBaseline = 'middle';
     const sep = m.retry ? ' \u2014 ' : '';
     const tw = ctx.measureText(m.text).width, sw = ctx.measureText(sep).width, rw = m.retry ? ctx.measureText('Retry').width : 0;
     const total = tw + sw + rw;
-    const cx = (x0 + x1) / 2, y = (T.y0 + T.y1) / 2;
+    const cx = (x0 + x1) / 2, y = (trendRows[0].y0 + trendRows[trendRows.length - 1].y1) / 2;
     let x = cx - total / 2;
     ctx.fillStyle = rgba(pal.chrome, 0.9);
     roundRect(ctx, x - 8, y - 9, total + 16, 18, 4); ctx.fill();
@@ -1276,6 +1289,241 @@ export function valueAt(pieces, ch, t) {
     }
     const val = tl.data[ch * tl.bins + i];
     return val === val ? { value: val } : null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Predictions: model lanes under the annotation lanes and rows of the trend strip, one painter for both.
+// The model is filled colour, the expert a thin outline or line, a dark rail underneath marks where they differ.
+
+const isPredRow = (id) => typeof id === 'string' && id.startsWith('pred:');
+export { isPredRow };
+
+/**
+ * ps (the predictions scene, from main.js): {set, alpha, items: [{id, head, parsed, mark, track}], byId: Map,
+ * now, tok(cssVar) -> colour, header: {left, right, error}, hoverT, nameOf(id), gate(item, win) -> bool}.
+ * box: {x0, x1, y0, y1}; xAt(t) -> x. lane: true in the lanes (2 px insets), false in the strip (1 px).
+ * Returns true while cells are still fading in.
+ */
+export function paintPrediction(ctx, L, pal, ps, item, box, xAt, { lane = true, makeCanvas = null } = {}) {
+  const set = ps.set;
+  if (!set || box.y1 - box.y0 < 3) return false;
+  const s = snapper(L.dpr);
+  const { head, parsed, mark = 0.5, track } = item;
+  const key = passKey(head);
+  const pass = set.passes.get(key);
+  const y0 = box.y0, y1 = box.y1;
+  const inset = lane ? 2 : 1, rail = 2;
+  const top = y0 + inset, bot = y1 - rail - inset;
+  const hh = Math.max(1, bot - top);
+  const tok = ps.tok;
+  const level = head.level === 'recording' ? 0.6 : 1;
+  const base = (ps.alpha ?? 1) * level;
+  let animating = false;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(box.x0, y0, box.x1 - box.x0, y1 - y0); ctx.clip();
+  const vis0 = box.x0 - 2, vis1 = box.x1 + 2;
+  const cellX = (w) => {
+    const c = w.t0 + pass.window_s / 2;
+    let xa = s.edge(xAt(c - w.hop / 2)), xb = s.edge(xAt(c + w.hop / 2));
+    if (xb - xa >= 5) xb -= s.px;
+    if (xb - xa < s.px) xb = xa + s.px;
+    return [xa, xb];
+  };
+  // Queued windows of a whole-recording job: the trend strip's hatch. The window being read: accent-soft.
+  const q = set.queued.get(key);
+  if (q && q.size && pass && makeCanvas) {
+    ctx.fillStyle = hatchPattern(ctx, pal, L.dpr, makeCanvas);
+    for (const k of q) {
+      const t0 = k / 1000, c = t0 + pass.window_s / 2;
+      const xa = s.edge(xAt(c - pass.window_s / 2)), xb = s.edge(xAt(c + pass.window_s / 2));
+      if (xb < vis0 || xa > vis1) continue;
+      ctx.fillRect(xa, y0, xb - xa, y1 - y0 - rail - 1);
+    }
+  }
+  if (set.reading && set.reading.pass === key && pass) {
+    const c = set.reading.start + pass.window_s / 2;
+    const w = pass.wins.get(Math.round(set.reading.start * 1000));
+    const hop = w ? w.hop : Math.min(pass.window_s, ps.hopOf ? ps.hopOf(key) : pass.window_s);
+    const xa = s.edge(xAt(c - hop / 2)), xb = s.edge(xAt(c + hop / 2));
+    ctx.fillStyle = pal.accentSoft; ctx.fillRect(xa, y0, Math.max(s.px, xb - xa), y1 - y0);
+  }
+  if (!pass || !parsed) { ctx.restore(); return false; }
+  const rowsN = STAGE_ROWS.length;
+  const stagePad = lane ? 4 : 2;
+  const yStage = (cls) => {
+    const r = STAGE_ROWS.indexOf(head.classes[cls]);
+    return y0 + stagePad + (Math.max(0, r) + 0.5) * ((y1 - y0 - 2 * stagePad) / rowsN);
+  };
+  // Stages: the expert hypnogram first, as a thin line under the model's segments.
+  if (head.kind === 'stages' && track) {
+    ctx.beginPath();
+    let prevY = null;
+    for (const it of track.items) {
+      const xa = xAt(it.t0), xb = xAt(it.t1);
+      if (xb < vis0 || xa > vis1) { prevY = null; continue; }
+      const cls = expertClass(head, track, it.t0, it.t1);
+      if (cls == null) { prevY = null; continue; }
+      const yy = s.line(yStage(cls));
+      if (prevY != null && prevY !== yy) { ctx.moveTo(s.line(xa), prevY); ctx.lineTo(s.line(xa), yy); }
+      ctx.moveTo(xa, yy); ctx.lineTo(xb, yy);
+      prevY = yy;
+    }
+    ctx.strokeStyle = rgba(pal.muted, 0.7); ctx.lineWidth = s.px; ctx.stroke();
+  }
+  const pairMid = s.line((top + bot) / 2);
+  if (head.kind === 'pair') { ctx.fillStyle = rgba(pal.ink, 0.18); ctx.fillRect(box.x0, pairMid - s.px / 2, box.x1 - box.x0, s.px); }
+  for (const w of set.cells(key)) {
+    const [xa, xb] = cellX(w);
+    if (xb < vis0 || xa > vis1) continue;
+    const pr = set.probs(w, head.id, parsed);
+    if (!pr) continue;
+    const f = set.fade(w, ps.now);
+    if (f < 1) animating = true;
+    const a = base * f;
+    const wd = xb - xa;
+    if (head.kind === 'binary') {
+      const p1 = pr[1];
+      const hgt = Math.max(s.px, p1 * hh);
+      ctx.fillStyle = rgba(tok(head.tokens[1]), (p1 >= mark ? 0.9 : 0.38) * a);
+      ctx.fillRect(xa, s.edge(bot - hgt), wd, bot - s.edge(bot - hgt));
+    } else if (head.kind === 'pair') {
+      const up = pr[0] >= pr[1];
+      const mag = Math.abs(pr[1] - 0.5) * 2 * ((bot - top) / 2);
+      const g = ps.gate ? ps.gate(item, w) : true;
+      ctx.fillStyle = rgba(tok(head.tokens[up ? 0 : 1]), (g ? 0.9 : 0.38) * a);
+      const hgt = Math.max(s.px, mag);
+      if (up) ctx.fillRect(xa, pairMid - hgt, wd, hgt); else ctx.fillRect(xa, pairMid, wd, hgt);
+    } else if (head.kind === 'stacked') {
+      let yy = bot;
+      for (let c = 0; c < pr.length; c++) {
+        const sh = pr[c] * hh;
+        if (sh <= 0) continue;
+        ctx.fillStyle = rgba(tok(head.tokens[c]), (c === head.noneClass ? 0.28 : 0.9) * a);
+        ctx.fillRect(xa, yy - sh, wd, sh + 0.2);
+        yy -= sh;
+      }
+    } else if (head.kind === 'stages') {
+      const c = argmax(pr);
+      ctx.fillStyle = rgba(tok(head.tokens[c]), (0.35 + 0.65 * clamp((pr[c] - 0.4) / 0.5, 0, 1)) * a);
+      ctx.fillRect(xa, s.edge(yStage(c) - 1.5), Math.max(s.px, wd + (wd >= 5 - s.px ? s.px : 0)), 3);
+    }
+    // The differ rail.
+    if (track) {
+      const e = expertClass(head, track, w.t0, w.t0 + pass.window_s);
+      if (e != null && e !== modelClass(head, pr, mark)) {
+        ctx.fillStyle = rgba(pal.ink, 0.85 * (ps.alpha ?? 1));
+        ctx.fillRect(xa, y1 - rail, Math.max(s.px, wd + (head.kind === 'stages' && wd >= 5 - s.px ? s.px : 0)), rail);
+      }
+    }
+  }
+  if (head.kind === 'binary') {
+    // The mark, and the expert's intervals as an outline.
+    const ty = s.line(bot - mark * hh);
+    ctx.setLineDash([2, 3]); ctx.strokeStyle = rgba(pal.ink, 0.28); ctx.lineWidth = s.px;
+    ctx.beginPath(); ctx.moveTo(box.x0, ty); ctx.lineTo(box.x1, ty); ctx.stroke(); ctx.setLineDash([]);
+    if (track && head.expert === 'seizure') {
+      ctx.strokeStyle = rgba(pal.muted, 0.9); ctx.lineWidth = s.px;
+      for (const it of track.items) {
+        if (normConcept(it.label) !== 'seizure') continue;
+        const xa = s.line(xAt(it.t0)), xb = s.line(xAt(it.t1) - s.px);
+        if (xb < vis0 || xa > vis1 || xb - xa < 3) continue;
+        ctx.strokeRect(xa, s.line(top - 1), xb - xa, s.edge(bot) - s.line(top - 1));
+      }
+    }
+  }
+  ctx.restore();
+  return animating;
+}
+
+function paintPredictionRow(ctx, L, pal, ps, r, xAt, x0, x1, makeCanvas) {
+  const item = ps.byId.get(r.id);
+  if (!item) return false;
+  const a = paintPrediction(ctx, L, pal, ps, item, { x0, x1, y0: r.y0, y1: r.y1 }, xAt, { lane: false, makeCanvas });
+  ctx.fillStyle = pal.grid;
+  const s = snapper(L.dpr);
+  if (!ps.set || !ps.set.passes.get(passKey(item.head))) ctx.fillRect(x0, s.line(r.y1 - 3), x1 - x0, s.px);   // an empty row reads as a row
+  return a;
+}
+
+/** The Model header row and one lane per head shown. Returns true while cells fade in. */
+export function drawPredictionLanes(ctx, L, v, pal, ps) {
+  const s = snapper(L.dpr);
+  let animating = false;
+  const xAt = (t) => xOf(L, v, t);
+  for (const lane of L.lanes) {
+    if (lane.id !== 'pred' && !isPredRow(lane.id)) continue;
+    const h = lane.y1 - lane.y0;
+    if (h < 2) continue;
+    const ym = (lane.y0 + lane.y1) / 2;
+    const k = clamp(h / (lane.full || h), 0, 1);
+    ctx.save();
+    ctx.globalAlpha = k;
+    if (lane.id === 'pred') {
+      laneName(ctx, L, pal, 'Model', ym, pal.faint);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(L.plot.x0, lane.y0, L.plot.w, h); ctx.clip();
+      ctx.font = font(10.5, 400); ctx.fillStyle = pal.faint; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+      ctx.fillText(ps.header.left, L.plot.x0 + 4, ym + 0.5);
+      let right = L.plot.x1 - 4;
+      if (ps.header.right) {
+        ctx.font = font(10.5, 400, true);
+        right -= tabText(ctx, ps.header.right, right, ym + 0.5, 'right') + 8;
+      }
+      if (ps.header.error) {
+        ctx.font = font(10.5, 600); ctx.fillStyle = pal.error;
+        ctx.textAlign = 'right'; ctx.fillText('!', right, ym + 0.5); ctx.textAlign = 'left';
+      }
+      ctx.restore();
+      ctx.fillStyle = pal.grid; ctx.fillRect(L.plot.x0, s.line(lane.y0) - s.px / 2, L.plot.w, s.px);
+      ctx.restore();
+      continue;
+    }
+    const item = ps.byId.get(lane.id);
+    if (item) {
+      if (paintPrediction(ctx, L, pal, ps, item, { x0: L.plot.x0, x1: L.plot.x1, y0: lane.y0, y1: lane.y1 }, xAt, { lane: true, makeCanvas: ps.makeCanvas })) animating = true;
+      laneName(ctx, L, pal, L.compact ? item.head.name.split(' ')[0] : item.head.name, ym);
+      // The hovered (or pinned) window: a 1 px accent frame over this head's own cell.
+      const t = ps.hoverT;
+      const set = ps.set;
+      const pass = set && set.passes.get(passKey(item.head));
+      const w = t != null && pass ? set.cellAt(passKey(item.head), t) : null;
+      if (w) {
+        const c = w.t0 + pass.window_s / 2;
+        const xa = s.line(xAt(c - w.hop / 2)), xb = s.line(xAt(c + w.hop / 2) - s.px);
+        if (xb - xa > 3) {
+          ctx.save(); ctx.beginPath(); ctx.rect(L.plot.x0, lane.y0, L.plot.w, h); ctx.clip();
+          ctx.strokeStyle = pal.accent; ctx.lineWidth = s.px;
+          ctx.strokeRect(xa, s.line(lane.y0), xb - xa, s.line(lane.y1 - s.px) - s.line(lane.y0));
+          ctx.restore();
+        }
+      }
+    }
+    ctx.restore();
+  }
+  return animating;
+}
+
+/** Soft accent band through the traces over the hovered window's extent (drawn beneath the traces). */
+export function drawWindowBand(ctx, L, v, pal, t0, t1) {
+  const s = snapper(L.dpr);
+  const xa = Math.max(L.plot.x0, s.edge(xOf(L, v, t0))), xb = Math.min(L.plot.x1, s.edge(xOf(L, v, t1)));
+  if (xb <= xa) return;
+  ctx.fillStyle = pal.accentSoft;
+  ctx.fillRect(xa, L.traces.y0, xb - xa, L.traces.h);
+}
+
+/** {item, win} of the model lane cell under (x, y), or {item, win: null} over an unread stretch; null elsewhere. */
+export function hitPrediction(L, v, ps, x, y) {
+  if (!ps) return null;
+  for (const lane of L.lanes) {
+    if (!isPredRow(lane.id) || y < lane.y0 || y >= lane.y1) continue;
+    const item = ps.byId.get(lane.id);
+    if (!item) return null;
+    const t = v.t0 + ((x - L.plot.x0) / L.plot.w) * v.span;
+    const win = ps.set ? ps.set.cellAt(passKey(item.head), t) : null;
+    return { item, win, t };
   }
   return null;
 }
