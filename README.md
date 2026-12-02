@@ -1,0 +1,204 @@
+# pEEGui
+
+A browser viewer for EEG. Signal, annotations and quantitative measures side by side.
+It reads only the stretch on screen, so recordings stay where they are: on this machine, or on a cluster over ssh.
+
+![CHB-MIT recording at the onset of a seizure](docs/overview.png)
+
+```bash
+git clone https://github.com/thepiglab/pEEGui.git && cd pEEGui
+uv run peegui --open            # or: pip install . && peegui --open
+```
+
+Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordings. Python ≥ 3.11, numpy.
+
+---
+
+## What you get
+
+| | |
+|---|---|
+| **Traces** | coloured by side of the head · 5 montages · zero-phase filters · ½ s to a whole night |
+| **Annotations** | seizures, events, channel-tied marks, expert votes, sleep stages as a hypnogram |
+| **Measures** | scalp maps · alpha/delta by artery territory · asymmetry · spectrum, for the page on screen |
+| **Trends** | spectrogram per hemisphere · alpha/delta · asymmetry, over the whole recording |
+| **Measuring** | shift-drag: duration, frequency, peak-to-peak |
+| **Remote data** | reads a slice at a time over an ssh connection you opened |
+| **Model overlay** | optional: token boundaries of the lab's EEG models (needs their `eegfm` package and PyTorch; hidden otherwise) |
+
+### Scroll, and the measures follow
+
+![Scrolling into a seizure: traces, scalp map and numbers move together](docs/scroll.gif)
+
+### Head: montage, band or ratio
+
+![Choosing what the head shows](docs/head.gif)
+
+### Shift-drag to measure
+
+![Shift-dragging across a stretch of EEG](docs/measure.gif)
+
+| Sleep, with its hypnogram | Dark theme, average reference, theta map |
+|---|---|
+| ![Two hours of a night's sleep](docs/sleep.png) | ![Siena recording in the dark theme](docs/dark.png) |
+
+---
+
+## Screen
+
+```
+┌ recording · montage · filters · sensitivity · page · trends ───────────────┐
+├──────────────┬──────────────────────────────────────────┬──────────────────┤
+│ datasets     │ annotation lanes   ▬▬ seizure ▬▬          │ Measures         │
+│              │ FP1-F7  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │   ╭───╮  map     │
+│ recordings   │ F7-T7   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │   ╰───╯          │
+│  · filter    │ ...     traces (left blue, right red)    │ ACA  L  R  asym  │
+│  · groups    │                                          │ MCA  ·  ·   ·    │
+│              ├──────────────────────────────────────────┤ PCA  ·  ·   ·    │
+│              │ trends: spectrogram · α/δ · asymmetry    │ spectrum         │
+│              │ navigator ░░▓░░░░░░░░░░░░░░░░░░░░░░░░░░░  │ Events Channels  │
+└──────────────┴──────────────────────────────────────────┴──────────────────┘
+```
+
+## Measures
+
+| Measure | What it is |
+|---|---|
+| Band power | share of 1–45 Hz power: δ 1–4 · θ 4–8 · α 8–13 · β 13–30 · γ 30–45 Hz |
+| Alpha/delta (ADR) | α power ÷ δ power; lower = slower EEG |
+| Theta/beta, slow/fast | θ ÷ β, (δ + θ) ÷ (α + β) |
+| Asymmetry | (L − R) ÷ (L + R) of ADR; < 0 = left slower |
+| Territories | ACA, MCA, PCA groups of electrodes (approximate) |
+| Symmetry index | pairwise brain symmetry index, 0 = same spectra on both sides |
+| Posterior rhythm | dominant 4–13 Hz peak at O1/O2 |
+| Spectral edge | frequency below which 95 % of 1–30 Hz power lies |
+| Suppression | share of ½ s windows under 10 µV peak-to-peak |
+
+Each electrode against the average of all scalp electrodes, unfiltered, Welch with 2 s windows, whatever montage is
+on screen. Full definitions: [API.md](API.md#quantitative-eeg-definitions-apimeasures-apitrends).
+
+## Montages
+
+| Montage | Rows |
+|---|---|
+| As recorded | the file's own channels |
+| Average reference | each electrode minus the mean of all scalp electrodes |
+| Double banana | ACNS LB-18.1 longitudinal bipolar chains |
+| Transverse | ACNS TB-18.1, front to back, left to right |
+| TCP | the 22 temporal-central-parasagittal pairs used by the TUH corpora |
+
+Built from referential electrodes or from recorded bipolar chains, whichever the file has.
+
+## Keys
+
+| Key | | Key | |
+|---|---|---|---|
+| ← → | page | `f` | fit the recording |
+| ↑ ↓ | sensitivity | `1`–`4` | span presets |
+| `+` `-` | zoom | `[` `]` | previous / next annotation |
+| drag, wheel | pan | shift-drag | measure |
+| pinch, ctrl-wheel | zoom | `?` | colours and shortcuts |
+
+---
+
+## Your own data
+
+A TOML registry, kept outside any repository. Looked up in this order:
+
+| | |
+|---|---|
+| 1 | `--registry PATH` |
+| 2 | `$EEGVIEW_REGISTRY` |
+| 3 | `./datasets.toml` |
+| 4 | `~/.config/eegview/datasets.toml` |
+
+```toml
+[[dataset]]
+id = "chbmit"
+name = "CHB-MIT"
+root = "/data/eeg/chbmit"
+format = "edf"
+annotations = ["chbmit"]
+line_freq = 60
+```
+
+| Field | Values |
+|---|---|
+| `format` | `edf` (EDF, EDF+, BDF, BDF+) · `zip-edf` · `store` · `hms` (parquet, needs pyarrow) |
+| `annotations` | `chbmit` `siena` `helsinki` `hmc` `sleep-edf` `nmt-events` `hms` `tuh` `bids` `manifest` `csv` |
+| `glob`, `exclude` | which files under `root` |
+| `line_freq` | 50 or 60, for the notch filter |
+| `host` | a `[[host]]` id, for data on another machine |
+
+EDF+ annotations inside a file are always read. Anything else: a `<recording>.annotations.csv` with
+`onset,duration,label[,channel][,track]`. Full example: [datasets.example.toml](datasets.example.toml).
+
+## On a cluster, or any machine over ssh
+
+```
+ browser ──http──▶ peegui (this machine) ══ ssh (your open connection) ══▶ python worker (cluster)
+   ▲                  │  tile cache                                         │ reads the slice
+   └── traces, maps ──┘◀──────────── reduced tiles, a few 100 kB ───────────┘ montage + filters
+```
+
+| Step | |
+|---|---|
+| 1. open a shared connection | `ssh mycluster` with `ControlMaster auto` and `ControlPath` in `~/.ssh/config` |
+| 2. register it | `[[host]]` with `ssh = "mycluster"` and the remote `python` (3.9+, numpy) |
+| 3. point datasets at it | `host = "mycluster"`, `root = "/data/eeg/..."` on that machine |
+
+```toml
+[[host]]
+id = "mycluster"
+ssh = "mycluster"
+python = "/path/to/venv/bin/python"
+
+[[dataset]]
+id = "remote-eeg"
+host = "mycluster"
+root = "/data/eeg/recordings"
+```
+
+| | |
+|---|---|
+| login | never: only `ssh -O check` on your open connection; offline otherwise |
+| install on the remote | nothing: the reader's source goes over stdin |
+| data copied | only the slice on screen, reduced to the screen's resolution |
+| remote process | one, low priority, two threads, exits when idle 30 min |
+| long listings | built once in the background, cached under `~/.cache/eegview/` |
+
+---
+
+## Sample recordings
+
+| File | Source | Length | Licence |
+|---|---|---|---|
+| `chbmit-chb01_03.edf` | CHB-MIT Scalp EEG Database | 4 min, one seizure | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| `siena-PN00-1.edf` | Siena Scalp EEG Database | 2.5 min, one seizure | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `sleepedf-SC4001.edf` | Sleep-EDF Database Expanded | 2 h, hypnogram | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+
+Excerpts with the original samples unchanged. Sources, changes and citations:
+[eegview/samples/SOURCES.md](eegview/samples/SOURCES.md).
+
+## Layout
+
+```
+eegview/          the service: readers, montages, filters, tiles, measures, annotations, HTTP, remote worker
+eegview/web/      the page: ES modules + Canvas 2D, no build step, no outside requests
+eegview/samples/  public sample recordings
+tests/            pytest · tests/web: node --test
+API.md            HTTP interface and worker protocol
+```
+
+```bash
+uv run --extra test pytest
+node --test tests/web/*.mjs
+```
+
+## Licence
+
+| | |
+|---|---|
+| Code | public domain ([Unlicense](LICENSE)) |
+| Sample recordings | their datasets' licences (above) |
+| Fonts | Katagami Sans and Mono, SIL Open Font License 1.1 |

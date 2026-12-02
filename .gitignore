@@ -1,0 +1,10 @@
+datasets.toml
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+node_modules/

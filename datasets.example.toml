@@ -1,0 +1,183 @@
+# EEG viewer dataset registry (example). The server reads the first of: --registry PATH, $EEGVIEW_REGISTRY,
+# ./datasets.toml (in the directory you start it from), ~/.config/eegview/datasets.toml. Copy this file to one of
+# those and edit it. Paths and the ssh alias here are placeholders.
+#
+# [[host]]     a machine reached through an ssh master connection that is already open (`ssh mycluster` in a
+#              terminal). The viewer never logs in itself: with no open master the dataset shows as offline.
+#   id         name used by datasets below
+#   ssh        the Host alias from ~/.ssh/config (that entry needs ControlMaster/ControlPath)
+#   python     interpreter on that machine: Python 3.9+ with numpy >= 1.22 (pyarrow only for HMS parquet)
+#
+# [[dataset]]
+#   id, name     short id and display name
+#   host         a [[host]] id; omit for data on this machine
+#   root         dataset folder (for zip-edf: the .zip file)
+#   format       edf | zip-edf | store (a preprocessed store: manifest.jsonl plus arrays/) | hms
+#   glob         recordings under root, default ["**/*.edf", "**/*.bdf"] (case-insensitive)
+#   exclude      globs to skip, matched on the base name (or the path when the glob has a '/')
+#   annotations  annotation sources: chbmit, siena, helsinki, hmc, sleep-edf, nmt-events, hms, bids, manifest,
+#                csv (<stem>.annotations.csv sidecars), and for the TUH corpora tusz, tuar, tusl, tuev, tuab, tuep
+#                (or tuh, which reads any TUH sidecar without knowing the corpus). EDF+ annotations in the file are
+#                always read.
+#   line_freq    mains frequency (50 or 60); the page's notch default and the model overlay's preprocessing
+#   montage      the montage a recording opens in: raw (default), avg, banana, transverse, tcp
+#   restricted   true for data under a use agreement: nothing from the dataset is kept on this machine's disk
+#                (its listing stays in memory; every API reply is sent with Cache-Control: no-store)
+#   listing_ttl_days   remote datasets: how long the listing cached on this machine is reused (default 14)
+#   listing_timeout_s  remote datasets: time allowed for the first full listing (default 900)
+#
+# [[model]]    optional, for the model overlay (needs the eegfm package and PyTorch): id, name, checkpoint
+#              and/or config, passed to eegview.model
+
+[[host]]
+id = "cluster"
+ssh = "mycluster"
+python = "/path/to/venv/bin/python"
+
+[[dataset]]
+id = "chbmit"
+name = "CHB-MIT scalp EEG"
+root = "/path/to/chbmit"
+format = "edf"
+annotations = ["chbmit"]
+line_freq = 60
+
+[[dataset]]
+id = "siena"
+name = "Siena scalp EEG"
+root = "/path/to/siena"
+annotations = ["siena"]
+line_freq = 50
+
+[[dataset]]
+id = "sleep-edf"
+name = "Sleep-EDF Expanded (cassette)"
+root = "/path/to/sleep-edf/sleep-cassette"
+glob = "*-PSG.edf"
+annotations = ["sleep-edf"]
+line_freq = 50
+
+[[dataset]]
+id = "hmc"
+name = "HMC sleep staging"
+root = "/path/to/hmc/recordings"
+exclude = ["*_sleepscoring.edf"]
+annotations = ["hmc"]
+line_freq = 50
+
+[[dataset]]
+id = "helsinki"
+name = "Helsinki neonatal seizures"
+root = "/path/to/helsinki"
+annotations = ["helsinki"]
+line_freq = 50
+
+[[dataset]]
+id = "tuh"
+name = "TUH EEG (remote)"
+host = "cluster"
+root = "/path/to/tuh_eeg/edf"
+glob = "*/*/*/*/*.edf"
+annotations = ["tuh"]
+restricted = true
+line_freq = 60
+listing_ttl_days = 30
+
+# The TUH corpora (NEDC). Per-channel annotations name TCP derivations, so `montage = "tcp"` opens each recording
+# with those rows on screen.
+[[dataset]]
+id = "tusz"
+name = "TUH seizure (TUSZ)"
+host = "cluster"
+root = "/path/to/tuh_eeg_seizure/v2.0.6"
+glob = "edf/*/*/*/*/*.edf"
+annotations = ["tusz"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "tuar"
+name = "TUH artifact (TUAR)"
+host = "cluster"
+root = "/path/to/tuh_eeg_artifact/v3.0.1"
+glob = "edf/*/*.edf"
+annotations = ["tuar"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "tusl"
+name = "TUH slowing (TUSL)"
+host = "cluster"
+root = "/path/to/tuh_eeg_slowing/v2.0.1"
+glob = "edf/*/*/*/*.edf"
+annotations = ["tusl"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "tuev"
+name = "TUH events (TUEV)"
+host = "cluster"
+root = "/path/to/tuh_eeg_events/v2.0.1"
+glob = "edf/*/*/*.edf"
+annotations = ["tuev"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "tuab"
+name = "TUH abnormal (TUAB)"
+host = "cluster"
+root = "/path/to/tuh_eeg_abnormal/v3.0.1"
+glob = "edf/*/*/*/*.edf"
+annotations = ["tuab"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "tuep"
+name = "TUH epilepsy (TUEP)"
+host = "cluster"
+root = "/path/to/tuh_eeg_epilepsy/v3.1.0"
+glob = "0*_*/*/*/*/*.edf"
+annotations = ["tuep", "tusz"]
+montage = "tcp"
+restricted = true
+line_freq = 60
+
+[[dataset]]
+id = "nmt"
+name = "NMT-Events (zip)"
+host = "cluster"
+root = "/path/to/nmt_events.zip"
+format = "zip-edf"
+annotations = ["nmt-events"]
+line_freq = 50
+
+[[dataset]]
+id = "hms"
+name = "HMS harmful brain activity"
+host = "cluster"
+root = "/path/to/hms"
+format = "hms"
+annotations = ["hms"]
+line_freq = 60
+
+[[dataset]]
+id = "store"
+name = "Preprocessed store"
+host = "cluster"
+root = "/path/to/store"
+format = "store"
+annotations = ["manifest"]
+
+[[model]]
+id = "final"
+name = "Final model"
+checkpoint = "/path/to/checkpoint.pt"
