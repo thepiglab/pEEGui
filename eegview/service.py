@@ -139,7 +139,8 @@ class Service:
         return {"id": rec.id, "name": rec.name, "duration_s": round(rec.duration_s, 6), "start": rec.start,
                 "fs": rec.fs, "info": rec.info(), "montages": out, "default_montage": self._default_montage(entry, ms),
                 "tile_bins": tiles.TILE_BINS, "max_level": tiles.max_level(rec.n_samples),
-                "n_samples": rec.n_samples, "line_freq": entry.get("line_freq"),
+                "n_samples": rec.n_samples,
+                "line_freq": (entry.get("line_freq_by_rec") or {}).get(rec.id, entry.get("line_freq")),
                 "measures": {"available": plan.available, "why": plan.why, "electrodes": len(plan.names)}}
 
     @staticmethod

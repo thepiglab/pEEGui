@@ -5,7 +5,7 @@ description = "A local web viewer for EEG recordings"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Unlicense"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "runtime/THIRD_PARTY.md"]
 keywords = ["EEG", "EDF", "viewer", "qEEG", "neurophysiology"]
 dependencies = ["numpy"]
 

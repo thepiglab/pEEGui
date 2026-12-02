@@ -1,0 +1,12 @@
+[package]
+name = "eegfm-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+eegfm-rt = { path = "../eegfm-rt" }
+wasm-bindgen = "=0.2.108"

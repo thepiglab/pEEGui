@@ -707,7 +707,7 @@ export function buildPredict(app, { isVisible = () => true } = {}) {
     } else {
       let text = '', sw = null;
       if (!ready && (P.model === 'downloading' || P.model === 'checking') && P.pendingRun) text = 'Starts when the download ends. You can keep reading the EEG.';
-      else if (viewRun) text = `${lr ? lr.text : describePlan(plan)} \u00b7 ${viewRun.done} of ${viewRun.n} read`;
+      else if (viewRun) text = `${lr ? lr.text : describePlan(plan)} \u00b7 ${Math.min(viewRun.done, viewRun.n)} of ${viewRun.n} read`;
       else if (lr && lr.done && lr.elapsed && lr.scope === scope && left === 0) text = `${lr.text} \u00b7 done in ${fmtDuration(lr.elapsed, false)}`;
       else if (scope === 'recording' && P.lastJob && P.lastJob.done && P.lastJob.elapsed && left === 0) text = `${describePlan(plan)} \u00b7 done in ${fmtDuration(P.lastJob.elapsed, false)}`;
       else if (n) {

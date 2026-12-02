@@ -1,0 +1,7 @@
+# Toolchain of the multi-threaded WebAssembly build only (build-wasm.sh runs cargo from this directory for `mt`):
+# atomics need the standard library rebuilt (-Z build-std), which is nightly-only. Everything else uses stable.
+[toolchain]
+channel = "nightly-2026-11-01"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

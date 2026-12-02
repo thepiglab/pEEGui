@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  ENCODERS, HEADS, SPACE, headById, encoderById, parseHead, applyHead, argmax, modelClass, isMarked, channelPlan,
+  ENCODERS, HEADS, RUNTIME, headById, encoderById, parseHead, applyHead, argmax, modelClass, isMarked, channelPlan,
   headAvailability, readList, assemble, passKey, hopFor, windowsFor, centreOut, chunkStarts, nearestFirst, planRun,
   describePlan, fmtDuration, PredictSet, expertTrack, expertClass, expertLabel, agreement, summarise, stepMarked,
   nextMark, predictReadout, encodePredict, decodePredict, bundleUrl, headUrl, cardUrl, runtimeUrl, bundleOf,
@@ -48,7 +48,7 @@ test('registry: encoders, files and heads are consistent', () => {
   assert.equal(headById('hmc').window_s, 30);
   assert.equal(headById('adftd').window_s, 5);
   assert.equal(headById('physionet_mi').window_s, 4);
-  assert.match(SPACE.commit, /^[0-9a-f]{40}$/);
+  assert.deepEqual([...RUNTIME.builds].sort(), ['base', 'mt', 'mt-relaxed', 'relaxed', 'simd']);
 });
 
 test('URLs: bundles and heads from each encoder\'s own repo at a pinned commit', () => {
@@ -62,6 +62,16 @@ test('URLs: bundles and heads from each encoder\'s own repo at a pinned commit',
   assert.equal(runtimeUrl('http://h/sub/page', 'simd', 'eegfm_wasm_bg.wasm'), 'http://h/sub/runtime/simd/eegfm_wasm_bg.wasm');
   const b = bundleOf(encoderById('110m'), 'int8');
   assert.deepEqual([b.key, b.bytes, b.dot7], ['110m.int8', 92109684, true]);
+});
+
+test('runtime: every build the worker may pick is in the committed build\'s manifest', () => {
+  const sums = readFileSync(new URL('../../eegview/web/runtime/SHA256SUMS', import.meta.url), 'utf8');
+  const listed = new Set(sums.trim().split('\n').map((l) => l.split('  ')[1]));
+  for (const b of RUNTIME.builds) {
+    for (const f of ['eegfm_wasm.js', 'eegfm_wasm_bg.wasm']) assert.ok(listed.has(`${b}/${f}`), `${b}/${f}`);
+    const url = runtimeUrl('http://h/', b);
+    assert.ok(url.startsWith('http://h/runtime/') && !url.includes('huggingface'));
+  }
 });
 
 // ---------------------------------------------------------------------------- heads

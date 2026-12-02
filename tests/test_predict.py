@@ -1,5 +1,5 @@
-"""What the predictions need from the server: cross-origin isolation headers, the same-origin model runtime (an
-allowlist of pinned files, checked by SHA-256, cached on disk) and the raw-samples endpoint (eegview/server.py,
+"""What the predictions need from the server: cross-origin isolation headers, the same-origin model runtime (the
+committed build, served only from its SHA-256 manifest) and the raw-samples endpoint (eegview/server.py,
 eegview/runtime.py)."""
 
 from __future__ import annotations
@@ -22,27 +22,25 @@ from test_edf import write_edf  # noqa: E402
 
 from eegview import registry, tiles  # noqa: E402
 from eegview.remote import RemoteBackend, bootstrap  # noqa: E402
-from eegview.runtime import FILES, Runtime  # noqa: E402
+from eegview.runtime import BUILDS, MANIFEST, ROOT, Runtime, load_manifest, read_manifest  # noqa: E402
 from eegview.server import App, make_server  # noqa: E402
 
 GLUE = b"export default async function init() {}\n"
 WASM = b"\0asm\1\0\0\0"
-PUBLISHED = {"simd/eegfm_wasm.js": GLUE, "simd/eegfm_wasm_bg.wasm": WASM, "base/eegfm_wasm.js": b"tampered"}
-ALLOWED = {"simd/eegfm_wasm.js": (len(GLUE), hashlib.sha256(GLUE).hexdigest()),
-           "simd/eegfm_wasm_bg.wasm": (len(WASM), hashlib.sha256(WASM).hexdigest()),
-           "base/eegfm_wasm.js": (len(GLUE), hashlib.sha256(GLUE).hexdigest())}   # published file differs
+# a runtime folder with its manifest: base/eegfm_wasm.js is listed with another file's hash (damaged on disk),
+# simd/extra.js is on disk but not listed
+ON_DISK = {"simd/eegfm_wasm.js": GLUE, "simd/eegfm_wasm_bg.wasm": WASM, "base/eegfm_wasm.js": b"tampered",
+           "simd/extra.js": GLUE}
+LISTED = {"simd/eegfm_wasm.js": GLUE, "simd/eegfm_wasm_bg.wasm": WASM, "base/eegfm_wasm.js": GLUE,
+          "mt/eegfm_wasm.js": GLUE}   # mt/eegfm_wasm.js: listed, missing on disk
 
 
-class FakeHub:
-    def __init__(self):
-        self.calls = []
-
-    def __call__(self, url):
-        self.calls.append(url)
-        path = url.split("/pkg/", 1)[1]
-        if path not in PUBLISHED:
-            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
-        return PUBLISHED[path]
+def write_runtime(root: Path) -> Path:
+    for rel, data in ON_DISK.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+    (root / MANIFEST).write_text("".join(f"{hashlib.sha256(d).hexdigest()}  {rel}\n" for rel, d in LISTED.items()))
+    return root
 
 
 @pytest.fixture(scope="module")
@@ -57,14 +55,13 @@ def server(tmp_path_factory):
         "host": [{"id": "here", "ssh": "mycluster"}],
         "dataset": [{"id": "local", "root": str(root)},
                     {"id": "remote", "host": "here", "format": "synthetic", "root": "/unused"}]}, "test.toml")
-    hub = FakeHub()
-    cache = tmp_path_factory.mktemp("cache")
-    app = App(reg, runtime=Runtime(root=cache, fetch=hub, files=ALLOWED),
+    rt = write_runtime(tmp_path_factory.mktemp("runtime"))
+    app = App(reg, runtime=Runtime(root=rt),
               backend_factory=lambda host: RemoteBackend(host, command=[sys.executable, "-u", "-c", bootstrap()],
                                                          check=None))
     srv = make_server(app, 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}", hub, cache, fs
+    yield f"http://127.0.0.1:{srv.server_address[1]}", rt, fs
     srv.shutdown()
     srv.server_close()
     for r in app.remotes.values():
@@ -91,49 +88,53 @@ def test_isolation_headers_on_every_reply(server):
     assert st == 200 and h["Content-Type"] == "font/woff2"
 
 
-def test_runtime_fetched_once_checked_and_cached(server):
-    base, hub, cache, _ = server
-    n0 = len(hub.calls)
+def test_runtime_served_from_the_package_folder(server):
+    base, rt, _ = server
     st, h, body = get(base, "/runtime/simd/eegfm_wasm.js")
     assert st == 200 and body == GLUE and h["Content-Type"].startswith("text/javascript")
     st, h, body = get(base, "/runtime/simd/eegfm_wasm_bg.wasm")
     assert st == 200 and body == WASM and h["Content-Type"] == "application/wasm"
-    assert (cache / "simd" / "eegfm_wasm.js").read_bytes() == GLUE
-    assert hub.calls[-1].endswith("/pkg/simd/eegfm_wasm_bg.wasm") and "/resolve/" in hub.calls[-1]
-    assert sum(c.endswith("/simd/eegfm_wasm.js") for c in hub.calls) == 1   # the glue was fetched once in all
-    n1 = len(hub.calls)
-    get(base, "/runtime/simd/eegfm_wasm.js")
-    get(base, "/runtime/simd/eegfm_wasm_bg.wasm")
-    assert len(hub.calls) == n1 and n1 <= n0 + 1   # served from the disk cache
-    (cache / "simd" / "eegfm_wasm.js").write_bytes(b"damaged")
-    st, _, body = get(base, "/runtime/simd/eegfm_wasm.js")
-    assert st == 200 and body == GLUE and len(hub.calls) == n1 + 1   # a damaged copy is fetched again
 
 
 def test_runtime_allowlist_only(server):
-    base, hub, _, _ = server
-    n0 = len(hub.calls)
-    for path in ("/runtime/simd/other.js", "/runtime/../server.py", "/runtime/%2e%2e/eegview/server.py",
+    base, *_ = server
+    for path in ("/runtime/simd/extra.js", "/runtime/simd/other.js", "/runtime/SHA256SUMS", "/runtime/../server.py",
+                 "/runtime/%2e%2e/eegview/server.py", "/runtime/%2e%2e/%2e%2e/runtime.py",
                  "/runtime/https://example.com/x.js", "/runtime/", "/runtime/mt/snippets/x/js/pool.js"):
         st, _, body = get(base, path)
         assert st == 404, path
-    assert len(hub.calls) == n0                # nothing outside the list is ever fetched
 
 
-def test_runtime_sha_mismatch_refused(server):
-    base, hub, cache, _ = server
+def test_runtime_damaged_or_missing_refused(server):
+    base, *_ = server
     st, _, body = get(base, "/runtime/base/eegfm_wasm.js")
-    assert st == 502 and b"does not match the published file" in body
-    assert not (cache / "base" / "eegfm_wasm.js").exists()
-    assert hub.calls[-1].endswith("/pkg/base/eegfm_wasm.js")
+    assert st == 500 and b"does not match its SHA-256" in body and b"tampered" not in body
+    st, _, body = get(base, "/runtime/mt/eegfm_wasm.js")
+    assert st == 500 and b"missing" in body
 
 
-def test_runtime_pins_every_build():
-    builds = {p.split("/")[0] for p in FILES}
-    assert builds == {"base", "simd", "relaxed", "mt", "mt-relaxed"}
-    for b in builds:
-        assert f"{b}/eegfm_wasm.js" in FILES and f"{b}/eegfm_wasm_bg.wasm" in FILES
-    assert all(len(sha) == 64 and size > 0 for size, sha in FILES.values())
+def test_manifest_parsing():
+    sha = "ab" * 32
+    assert read_manifest(f"{sha}  mt/eegfm_wasm.js\n\n") == {"mt/eegfm_wasm.js": sha}
+    for bad in (f"{sha}  ../x.js", f"{sha}  /etc/passwd", "abc  x.js", f"{sha} *x.js"):
+        with pytest.raises(ValueError):
+            read_manifest(bad)
+
+
+def test_committed_runtime_matches_its_manifest():
+    # the built runtime ships in the package: every build's glue and module, each file as listed
+    files = load_manifest(ROOT)
+    assert {p.split("/")[0] for p in files} == set(BUILDS)
+    for b in BUILDS:
+        assert f"{b}/eegfm_wasm.js" in files and f"{b}/eegfm_wasm_bg.wasm" in files
+    for b in ("mt", "mt-relaxed"):   # the thread pool's worker script, next to the glue
+        assert any(p.startswith(f"{b}/snippets/") and p.endswith("/js/pool.js") for p in files)
+    on_disk = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file()} - {MANIFEST}
+    assert on_disk == set(files)
+    rt = Runtime()
+    for p in files:
+        assert hashlib.sha256(rt.get(p)).hexdigest() == files[p]
+    assert (ROOT / "mt" / "eegfm_wasm_bg.wasm").read_bytes()[:4] == b"\0asm"
 
 
 def samples(base, q):
@@ -142,7 +143,7 @@ def samples(base, q):
 
 
 def test_samples_local(server):
-    base, _, _, fs = server
+    base, _, fs = server
     st, h, body = samples(base, "ds=local&rec=rec.edf&t0=2&t1=4.5&channels=EEG%20T3-REF,EEG%20Fp1-REF")
     assert st == 200 and h["Content-Type"] == "application/octet-stream" and h["Cache-Control"] == "no-store"
     n = int.from_bytes(body[:4], "little")

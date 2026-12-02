@@ -50,14 +50,15 @@ Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordin
 ```
 ┌ recording · montage · filters · sensitivity · page · trends ───────────────┐
 ├──────────────┬──────────────────────────────────────────┬──────────────────┤
-│ datasets     │ annotation lanes   ▬▬ seizure ▬▬          │ Measures         │
-│              │ FP1-F7  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │   ╭───╮  map     │
-│ recordings   │ F7-T7   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │   ╰───╯          │
-│  · filter    │ ...     traces (left blue, right red)    │ ACA  L  R  asym  │
-│  · groups    │                                          │ MCA  ·  ·   ·    │
-│              ├──────────────────────────────────────────┤ PCA  ·  ·   ·    │
-│              │ trends: spectrogram · α/δ · asymmetry    │ spectrum         │
-│              │ navigator ░░▓░░░░░░░░░░░░░░░░░░░░░░░░░░░  │ Events Channels  │
+│ datasets     │ annotation lanes   ▬▬ seizure ▬▬         │ Model            │
+│              │ prediction lanes   ▁▁▁▇███████▇▁▁        │  encoder  292 MB │
+│ recordings   │ FP1-F7  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │  head [x] seizure│
+│  · filter    │ F7-T7   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  │  run on view     │
+│  · groups    │ ...     traces (left blue, right red)    │  window · probs  │
+│              ├──────────────────────────────────────────┤  agree 21 of 25  │
+│              │ trends: spectrogram · α/δ · asymmetry    │                  │
+│              │ predictions: one row per head  ▁▇█▇▁     │ Measures Events  │
+│              │ navigator ░░▓░░░░░░░░░░░░░░░░░░░░░░░░░░░ │ Channels File    │
 └──────────────┴──────────────────────────────────────────┴──────────────────┘
 ```
 
@@ -104,10 +105,26 @@ The Model tab runs the lab's public EEG encoders in this browser. Research model
 | Input | each head's own electrodes, as recorded, conditioned the model's way (notch, 0.3–75 Hz, 200 Hz), whatever the montage on screen |
 | Privacy | the recording never leaves this computer; only the model files come from Hugging Face |
 
-The encoders are released under the eegfm responsible-use licence (model card on each Hugging Face repo). The
-WebAssembly runtime comes from the public Space `mkieffer/eeg-encoder-demo` at a pinned commit: the server fetches it
-once, checks it and keeps it under `~/.cache/eegview/runtime/`. The page is served cross-origin isolated (COOP and
-COEP), so the runtime uses several threads.
+The encoders are released under the eegfm responsible-use licence (model card on each Hugging Face repo).
+
+| Runtime | |
+|---|---|
+| What | the lab's Rust encoder runtime, compiled to WebAssembly (source in `runtime/`) |
+| Shipped | built, in the package (`eegview/web/runtime/`, ~1.9 MB): no Rust toolchain needed |
+| Served | from this server at `/runtime/<build>/`, each file checked against `SHA256SUMS` |
+| Threads | the page is cross-origin isolated (COOP and COEP), so the runtime uses several |
+| Builds | `mt-relaxed`, `mt` with threads; `relaxed`, `simd`, `base` on one thread |
+
+### Model overlay
+
+Optional, and separate from the predictions above: how the lab's own EEG models cut a window into tokens.
+
+| | |
+|---|---|
+| Draws | the model's window grid, the token boundaries it places on each channel, and a change strip (how much each token differs from the one before) |
+| Needs | the lab's `eegfm` package (installed, or `$EEGVIEW_EEGFM_SRC` naming a directory that contains `eegfm/`) and PyTorch |
+| Enable | a `[[model]]` entry in the registry with `checkpoint` (or `config`): see `datasets.example.toml` and [API.md](API.md#apimodels) |
+| Public installs | do not show it: without `eegfm`, PyTorch and a `[[model]]` entry the overlay stays hidden |
 
 ## Keys
 
@@ -207,22 +224,32 @@ Excerpts; samples unchanged except the ADFTD files, converted from EEGLAB to 16-
 ## Layout
 
 ```
-eegview/          the service: readers, montages, filters, tiles, measures, annotations, HTTP, remote worker
-eegview/web/      the page: ES modules + Canvas 2D, no build step; outside requests only for the model files
-eegview/samples/  public sample recordings
-tests/            pytest · tests/web: node --test
-API.md            HTTP interface and worker protocol
+eegview/              the service: readers, montages, filters, tiles, measures, annotations, HTTP, remote worker
+eegview/web/          the page: ES modules + Canvas 2D, no build step; outside requests only for the model files
+eegview/web/runtime/  the built WebAssembly runtime and its SHA256SUMS (committed)
+eegview/samples/      public sample recordings
+runtime/              the runtime's Rust source (not in the wheel)
+tests/                pytest · tests/web: node --test
+API.md                HTTP interface and worker protocol
 ```
 
-```bash
-uv run --extra test pytest
-node --test tests/web/*.mjs
-```
+## Development
+
+| Task | Command |
+|---|---|
+| Python tests | `uv run --extra test pytest` |
+| Page tests | `node --test tests/web/*.mjs` |
+| Runtime tests | `cd runtime && cargo test --release` |
+| Rebuild the runtime | `runtime/build-wasm.sh` (all five builds and `SHA256SUMS`; see `runtime/README.md`) |
+
+The rebuild needs stable Rust with the `wasm32-unknown-unknown` target, the nightly pinned in
+`runtime/mt/rust-toolchain.toml`, the `wasm-bindgen` CLI 0.2.108 and `wasm-opt`. It is byte-reproducible.
 
 ## Licence
 
 | | |
 |---|---|
 | Code | public domain ([Unlicense](LICENSE)) |
+| WebAssembly runtime | public domain ([Unlicense](LICENSE)); third-party notices in [runtime/THIRD_PARTY.md](runtime/THIRD_PARTY.md) |
 | Sample recordings | their datasets' licences (above) |
 | Fonts | Katagami Sans and Mono, SIL Open Font License 1.1 |

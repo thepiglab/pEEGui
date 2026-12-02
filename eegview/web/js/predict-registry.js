@@ -2,10 +2,8 @@
 // where their heads are, and what each head reads and answers. Facts only: no scores of any kind. Generated from
 // the published head files; a head's `scores` block is dropped when it is parsed (predict.js parseHead).
 
-/** The public Space that publishes the WebAssembly runtime, at a pinned commit (eegview/runtime.py fetches it). */
-export const SPACE = { repo: 'mkieffer/eeg-encoder-demo', commit: '5f2efd19e8a1a0b65cf2bcb50da64a2e8185eb5d' };
-
-/** The runtime's builds, served by the local server at /runtime/<build>/ (eegview/runtime.py). */
+/** The runtime's builds, built from runtime/ into eegview/web/runtime/ and served at /runtime/<build>/
+ *  (eegview/runtime.py). */
 export const RUNTIME = { base: './runtime/', builds: ['mt-relaxed', 'mt', 'relaxed', 'simd', 'base'] };
 
 /** The encoders' licence, in short; the full text and model card are on each repo's page. */

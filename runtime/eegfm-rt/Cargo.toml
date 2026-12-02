@@ -1,0 +1,13 @@
+[package]
+name = "eegfm-rt"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime for the EEG foundation-model encoders (V1 EEGHNet and V2 EEGV2 embeddings)"
+publish = false
+
+[dependencies]
+
+[features]
+# macOS only: float32 matrix multiplies of nn.Linear through Apple Accelerate (cblas_sgemm, which uses the matrix
+# coprocessor) instead of the NEON kernels (f32 bundles, and f16 bundles converted at load)
+accelerate = []

@@ -71,3 +71,10 @@ def test_more_samples_annotations(svc, rid, n, label):
     assert len(tr["items"]) == n
     if label:
         assert label in {i["label"] for i in tr["items"]}
+
+
+@pytest.mark.parametrize("rid, hz", [("chbmit-chb01_03.edf", 60.0), ("hmc-SN001.edf", 50.0),
+                                     ("siena-PN00-1.edf", 50.0)])
+def test_samples_line_freq(svc, rid, hz):
+    s, e = svc
+    assert s.handle("recording", e, {"rec": rid})[0]["line_freq"] == hz

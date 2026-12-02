@@ -3,11 +3,11 @@
 // stretches, the hover readout, the URL hash keys and the URLs of the published files. No DOM; drawing is in
 // plot.js, the worker client in predict-engine.js, the panel in predict-panel.js. See DESIGN in the Model tab.
 
-import { ENCODERS, HEADS, SPACE, RUNTIME, LICENCE } from './predict-registry.js';
+import { ENCODERS, HEADS, RUNTIME, LICENCE } from './predict-registry.js';
 import { normChannel, electrodesOf, electrodeSide } from './channels.js';
 import { normStage, STAGE_ORDER } from './annotations.js';
 
-export { ENCODERS, HEADS, SPACE, RUNTIME, LICENCE };
+export { ENCODERS, HEADS, RUNTIME, LICENCE };
 
 export const PRECISIONS = ['int8', 'f16'];
 export const MARKS = [0.5, 0.7, 0.9];

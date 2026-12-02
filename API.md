@@ -192,11 +192,11 @@ float32 LE  [channels, n]
 ### `/runtime/<build>/<file>`
 
 The encoders' WebAssembly runtime (`eegview/runtime.py`), served from this origin because worker scripts must be
-same-origin and the multi-threaded builds start their thread pool from files next to the glue. The files are published
-in the public Hugging Face Space `mkieffer/eeg-encoder-demo` under `pkg/`; the server fetches each one once, at the
-commit pinned in `runtime.py`, checks it against the SHA-256 pinned there, keeps it in
-`$EEGVIEW_CACHE/runtime/<commit>/` (default `~/.cache/eegview/runtime/<commit>/`) and serves it from there. Only the
-pinned files can be asked for (404 otherwise); a file that does not match its SHA-256 is refused (502) and not kept.
+same-origin and the multi-threaded builds start their thread pool from files next to the glue. The files are built
+from `runtime/` by `runtime/build-wasm.sh` and ship in the package under `eegview/web/runtime/`, with
+`SHA256SUMS` (written by the build). Only the files listed there can be asked for (404 otherwise, the manifest itself
+included); each is checked against its SHA-256 before it is first served, and a missing or damaged file is a 500.
+Nothing is fetched from elsewhere.
 
 | Build | Files | Used when |
 |---|---|---|
