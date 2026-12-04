@@ -26,24 +26,12 @@ REGISTRY = Path(__file__).resolve().parents[1] / "eegview" / "web" / "js" / "pre
 # The roster, in the order the chooser lists it (the first is the default). `dot7`: the int8 bundle was quantised
 # to 7-bit products, so the runtime may use its faster kernel; leave it False unless the bundle's publisher says so.
 ROSTER = [
-    {"id": "xl-clin-40k", "name": "XL clinical", "repo": "mkieffer/eegfm-encoder-v29-xl-salt-clin-40k", "d": 1280,
-     "speed": [1, 3], "dot7": False,
-     "lead": "Largest and most thorough · about 1 to 3 s a window"},
-    {"id": "50m", "name": "50M", "repo": "mkieffer/eegfm-encoder-v29-50m-distill", "d": 512,
-     "speed": [0.15, 0.5], "dot7": False,
-     "lead": "Distilled from XL clinical · fast"},
-    {"id": "20m", "name": "20M", "repo": "mkieffer/eegfm-encoder-v29-20m-distill", "d": 384,
-     "speed": [0.08, 0.3], "dot7": False,
-     "lead": "Distilled from XL clinical · fastest"},
-    {"id": "xl", "name": "XL", "repo": "mkieffer/eegfm-encoder-v29-xl-salt", "d": 1280,
-     "speed": [1, 3], "dot7": True,
-     "lead": "Largest, trained on many collections · about 1 to 3 s a window"},
-    {"id": "xl-clin", "name": "XL clinical (20k)", "repo": "mkieffer/eegfm-encoder-v29-xl-salt-clin", "d": 1280,
-     "speed": [1, 3], "dot7": True,
-     "lead": "Earlier XL clinical checkpoint · about 1 to 3 s a window"},
-    {"id": "110m", "name": "110M", "repo": "mkieffer/eegfm-encoder-v29-salt-110m", "d": 768,
-     "speed": [0.3, 1], "dot7": True,
-     "lead": "Three times faster than XL · about 0.3 to 1 s a window"},
+    {"id": "flow-6m", "name": "pEEG-Flow 6M", "repo": "mkieffer/pEEG-Flow-6M", "d": 192,
+     "speed": [0.3, 1.5], "dot7": False,
+     "lead": "Small and fast \u00b7 about 0.3 to 1.5 s a window"},
+    {"id": "flow-100m", "name": "pEEG-Flow 100M", "repo": "mkieffer/pEEG-Flow-100M", "d": 640,
+     "speed": [3, 10], "dot7": False,
+     "lead": "Largest, trained on 24 collections \u00b7 about 3 to 10 s a window"},
 ]
 
 

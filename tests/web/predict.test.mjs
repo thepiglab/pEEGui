@@ -26,18 +26,17 @@ test('registry: no scores, accuracy or results anywhere', () => {
 });
 
 test('registry: encoders, files and heads are consistent', () => {
-  assert.deepEqual(ENCODERS.map((e) => e.id), ['xl-clin-40k', 'xl', 'xl-clin', '110m']);   // the first is the default
+  assert.deepEqual(ENCODERS.map((e) => e.id), ['flow-6m', 'flow-100m']);   // the first is the default
   for (const e of ENCODERS) {
     assert.match(e.commit, /^[0-9a-f]{40}$/);
     for (const p of ['int8', 'f16']) {
       assert.match(e.files[p].sha256, /^[0-9a-f]{64}$/);
-      assert.ok(e.files[p].bytes > 50e6);
+      assert.ok(e.files[p].bytes > 1e6);
     }
     for (const t of e.tasks) { assert.ok(headById(t), t); assert.match(e.heads.files[t][1], /^[0-9a-f]{64}$/); }
   }
-  assert.equal(encoderById('xl-clin-40k').tasks.length, 9);
-  assert.ok(!encoderById('xl-clin-40k').tasks.includes('hms6'));
-  assert.equal(encoderById('110m').tasks.length, 13);
+  assert.equal(encoderById('flow-6m').tasks.length, 13);
+  assert.equal(encoderById('flow-100m').tasks.length, 13);
   assert.equal(HEADS.length, 13);
   for (const h of HEADS) {
     assert.equal(h.labels.length, h.classes.length);
@@ -52,16 +51,16 @@ test('registry: encoders, files and heads are consistent', () => {
 });
 
 test('URLs: bundles and heads from each encoder\'s own repo at a pinned commit', () => {
-  const xl = encoderById('xl-clin'), k40 = encoderById('xl-clin-40k');
-  assert.equal(bundleUrl(xl, 'int8'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin/resolve/${xl.commit}/w12b_v29_xl_sc_20k_s1_i8.npz`);
+  const xl = encoderById('flow-100m'), k40 = encoderById('flow-6m');
+  assert.equal(bundleUrl(xl, 'int8'), `https://huggingface.co/mkieffer/pEEG-Flow-100M/resolve/${xl.commit}/pf-100m-soap-repa_i8.npz`);
   assert.ok(bundleUrl(xl, 'f16').endsWith('_f16.npz'));
-  assert.equal(headUrl(xl, 'chbmit'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin/resolve/${xl.commit}/heads/chbmit.json`);
-  assert.equal(headUrl(k40, 'siena'), `https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin-40k/resolve/${k40.commit}/heads/siena.json`);
-  assert.equal(cardUrl(xl), 'https://huggingface.co/mkieffer/eegfm-encoder-v29-xl-salt-clin');
+  assert.equal(headUrl(xl, 'chbmit'), `https://huggingface.co/mkieffer/pEEG-Flow-100M/resolve/${xl.commit}/heads/chbmit.json`);
+  assert.equal(headUrl(k40, 'siena'), `https://huggingface.co/mkieffer/pEEG-Flow-6M/resolve/${k40.commit}/heads/siena.json`);
+  assert.equal(cardUrl(xl), 'https://huggingface.co/mkieffer/pEEG-Flow-100M');
   assert.equal(runtimeUrl('http://127.0.0.1:8772/', 'mt-relaxed'), 'http://127.0.0.1:8772/runtime/mt-relaxed/eegfm_wasm.js');
   assert.equal(runtimeUrl('http://h/sub/page', 'simd', 'eegfm_wasm_bg.wasm'), 'http://h/sub/runtime/simd/eegfm_wasm_bg.wasm');
-  const b = bundleOf(encoderById('110m'), 'int8');
-  assert.deepEqual([b.key, b.bytes, b.dot7], ['110m.int8', 92109684, true]);
+  const b = bundleOf(encoderById('flow-6m'), 'int8');
+  assert.deepEqual([b.key, b.bytes, b.dot7], ['flow-6m.int8', 4993458, false]);
 });
 
 test('runtime: every build the worker may pick is in the committed build\'s manifest', () => {
@@ -159,8 +158,9 @@ test('channel matching: referential, recorded bipolar (new temporal names), deri
 });
 
 test('greyed reasons: encoder first, then electrodes', () => {
-  const k40 = encoderById('xl-clin-40k'), xl = encoderById('xl-clin');
-  assert.deepEqual(headAvailability(ref19, k40, headById('hms6')), { ok: false, why: 'not made for this encoder', kind: 'encoder' });
+  const xl = encoderById('flow-100m');
+  const lacking = { ...encoderById('flow-6m'), tasks: ['siena'] };   // an encoder published without that head
+  assert.deepEqual(headAvailability(ref19, lacking, headById('hms6')), { ok: false, why: 'not made for this encoder', kind: 'encoder' });
   assert.equal(headAvailability(chb, xl, headById('siena')).why, 'needs 19 electrodes');
   assert.equal(headAvailability(chb, xl, headById('hmc')).why, 'needs F4, C4, O2, C3');
   assert.ok(headAvailability(ref19, xl, headById('hmc')).ok);
@@ -244,7 +244,7 @@ const emb = (v) => Float32Array.from([v, 0, 0]);
 const parsedBin = parseHead(fakeHead(), null, 3);   // p1 = sigmoid((v - 1) / 2)
 
 function setWith(starts, values, { hop = 10, head = headById('chbmit') } = {}) {
-  const s = new PredictSet('k', { encoder: '110m', precision: 'int8', duration: 240 });
+  const s = new PredictSet('k', { encoder: 'flow-6m', precision: 'int8', duration: 240 });
   starts.forEach((t, i) => s.put(passKey(head), head.window_s, t, hop, emb(values[i])));
   return s;
 }
@@ -323,20 +323,20 @@ test('stepping between marked stretches, only among read windows', () => {
 // ---------------------------------------------------------------------------- hash, colours, samples
 
 test('hash round trip: pe, ph, pm, ps', () => {
-  const st = decodeState('#ds=s&rec=r&pe=xl-clin.f16&ph=hmc,chbmit,nope&pm=chbmit:0.7,hmc:0.5,siena:0.3&ps=hmc');
-  assert.equal(st.pe, 'xl-clin');
+  const st = decodeState('#ds=s&rec=r&pe=flow-100m.f16&ph=hmc,chbmit,nope&pm=chbmit:0.7,hmc:0.5,siena:0.3&ps=hmc');
+  assert.equal(st.pe, 'flow-100m');
   assert.equal(st.pp, 'f16');
   assert.deepEqual(st.ph, ['chbmit', 'hmc']);     // registry order, unknown heads dropped
   assert.deepEqual(st.pm, { chbmit: 0.7, hmc: 0.5 });
   assert.deepEqual(st.ps, ['hmc']);
   assert.ok(st.predictSet);
   const h = encodeState(st);
-  assert.match(h, /pe=xl-clin\.f16&ph=chbmit,hmc&pm=chbmit:0\.7&ps=hmc$/);   // a 0.5 mark is the default
+  assert.match(h, /pe=flow-100m\.f16&ph=chbmit,hmc&pm=chbmit:0\.7&ps=hmc$/);   // a 0.5 mark is the default
   assert.deepEqual(decodeState('#' + h).ph, st.ph);
   assert.equal(decodeState('#pe=bogus').pe, '');
   assert.equal(decodeState('#ds=x').predictSet, false);
   assert.equal(encodeState(decodeState('#ds=x')), 'ds=x');
-  assert.deepEqual(encodePredict({ pe: '110m', pp: 'int8', ph: [], pm: {}, ps: [] }), [['pe', '110m']]);
+  assert.deepEqual(encodePredict({ pe: 'flow-6m', pp: 'int8', ph: [], pm: {}, ps: [] }), [['pe', 'flow-6m']]);
   assert.deepEqual(decodePredict({ ph: 'a,b,c,d,e,f,g' }).ph, []);
 });
 

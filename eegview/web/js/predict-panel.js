@@ -8,7 +8,7 @@ import { icon } from './icons.js';
 import { formatHMS } from './util.js';
 import { HeadCanvas, electrode } from './headmap.js';
 import {
-  ENCODERS, HEADS, LICENCE, PRECISIONS, MARKS, MAX_LANES, VIEW_CAP, VIEW_CAP_SLOW, DEFAULT_ENCODER,
+  ENCODERS, HEADS, LICENCE, PRECISIONS, MARKS, MAX_LANES, VIEW_CAP, VIEW_CAP_SLOW, DEFAULT_ENCODER, FAST_ENCODER,
   encoderById, headById, bundleOf, cardUrl, encKey, headAvailability, planRun, describePlan,
   fmtDuration, fmtMB, PredictSet, passKey, expertTrack, expertLabel, agreement, summarise, stepMarked,
   predictReadout, windowRange, argmax, electrodesPresent, STANDARD_19, isMarked,
@@ -399,7 +399,7 @@ export function buildPredict(app, { isVisible = () => true } = {}) {
   }
   function subLine(e) {
     const ms = P.speed[encKey(e.id, P.precision)];
-    return ms && e.id !== 'xl-clin-40k' ? e.sub.replace(/about [\d.]+ to [\d.]+ s a window/, `about ${fmtSpeed(ms)} a window`) : e.sub;
+    return ms ? e.sub.replace(/about [\d.]+ to [\d.]+ s a window/, `about ${fmtSpeed(ms)} a window`) : e.sub;
   }
   const fmtSpeed = (ms) => (ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
 
@@ -687,11 +687,11 @@ export function buildPredict(app, { isVisible = () => true } = {}) {
       let text = 'Nearest the view first', sw = null;
       if (job.done >= 3 || measured()) {
         text = rem > 1800 ? `${cap(fmtDuration(rem))} \u00b7 it keeps going while you read, and stops if you close the tab` : `${cap(fmtDuration(rem))} left \u00b7 nearest the view first`;
-        if (rem > 600 && P.encoder !== '110m') sw = fmtDuration((job.n - job.done) * ((P.rate[encKey('110m', 'int8')] || 0.7)));
+        if (rem > 600 && P.encoder !== FAST_ENCODER) sw = fmtDuration((job.n - job.done) * ((P.rate[encKey(FAST_ENCODER, 'int8')] || 0.7)));
       }
       parts.push({ key: 'status', sig: `job|${text}|${sw}`, build: () => {
         const st = h('div', { class: 'pd-status', text });
-        if (sw) st.append(h('br'), `The 110M encoder would take ${sw}. `, textButton('Switch', () => { stopJob(); setEncoder('110m', 'int8'); }));
+        if (sw) st.append(h('br'), `The 6M encoder would take ${sw}. `, textButton('Switch', () => { stopJob(); setEncoder(FAST_ENCODER, 'int8'); }));
         return st;
       } });
     } else if (P.error && (P.error.where === 'run' || P.error.where === 'heads')) {
@@ -700,7 +700,7 @@ export function buildPredict(app, { isVisible = () => true } = {}) {
         if (P.error.where === 'heads') st.append('The heads could not be fetched. ', textButton('Try again', () => run(scope)));
         else {
           st.append(`The model stopped: ${P.error.oom ? 'this browser ran out of memory' : P.error.message}. `, textButton('Try again', () => run(scope)));
-          if (P.error.oom && P.encoder !== '110m') st.append(h('br'), 'The 110M encoder needs about a third as much.');
+          if (P.error.oom && P.encoder !== FAST_ENCODER) st.append(h('br'), 'The 6M encoder needs far less.');
         }
         return st;
       } });
@@ -713,11 +713,11 @@ export function buildPredict(app, { isVisible = () => true } = {}) {
       else if (n) {
         text = `${describePlan(plan)} \u00b7 ${fmtDuration(est)}`;
         if (scope === 'recording' && est > 1800) text += ' \u00b7 it keeps going while you read, and stops if you close the tab';
-        if (scope === 'recording' && est > 600 && P.encoder !== '110m') sw = fmtDuration(left * (P.rate[encKey('110m', 'int8')] || 0.7));
+        if (scope === 'recording' && est > 600 && P.encoder !== FAST_ENCODER) sw = fmtDuration(left * (P.rate[encKey(FAST_ENCODER, 'int8')] || 0.7));
       } else text = 'No whole window in this stretch.';
       parts.push({ key: 'status', sig: `st|${text}|${sw}`, build: () => {
         const st = h('div', { class: 'pd-status num', text });
-        if (sw) st.append(h('br'), `The 110M encoder would take ${sw}. `, textButton('Switch', () => setEncoder('110m', 'int8')));
+        if (sw) st.append(h('br'), `The 6M encoder would take ${sw}. `, textButton('Switch', () => setEncoder(FAST_ENCODER, 'int8')));
         return st;
       } });
     }

@@ -17,7 +17,8 @@ export const VIEW_CAP_SLOW = 8;      // ... when the measured speed is above 5 s
 export const MARGIN_S = 6;           // conditioning margin either side of a span (the longest filter is ~11 s)
 export const SPAN_WINDOWS = 12;      // windows per span sent to the worker
 export const FADE_MS = 150;
-export const DEFAULT_ENCODER = 'xl-clin-40k';
+export const DEFAULT_ENCODER = 'flow-6m';
+export const FAST_ENCODER = 'flow-6m';   // the one offered when a run would take long or memory ran out
 
 const ENC_BY_ID = new Map(ENCODERS.map((e) => [e.id, e]));
 const HEAD_BY_ID = new Map(HEADS.map((h) => [h.id, h]));
