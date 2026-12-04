@@ -192,9 +192,8 @@ function render(now) {
     width: cssW, height: cssH, dpr, compact: app.compact,
     gutterW: gutterWidth(ctx, chans, [
       ...app.ann.laneTracks.map((t) => t.name), ...(modelLaneOn() && app.model ? ['Model'] : []),
-      ...(app.pred && app.rec ? app.pred.laneNames() : []),
       ...(tOn ? TREND_ROWS.filter((r) => tch.rows.has(r.id)).map((r) => r.label) : []),
-    ]),
+    ], app.pred && app.rec ? app.pred.laneNames() : []),
     rowWeights: chans.map((c) => app.rowAnim.get(c.name) ?? 1), lanes,
     rowGroups: chans.map((c) => (c.group == null ? 0 : c.group)),
   });
@@ -320,9 +319,9 @@ function render(now) {
  * a phone and short names do not leave a wide empty margin on a desktop. Measured once per set of names.
  */
 let gutterMemo = { key: '', w: 0 };
-function gutterWidth(ctx, chans, names = []) {
+function gutterWidth(ctx, chans, names = [], marked = []) {
   const compact = app.compact;
-  const key = `${compact}|${P.fontKey()}|${chans.map((c) => c.name).join('\u0001')}|${names.join('\u0001')}`;
+  const key = `${compact}|${P.fontKey()}|${chans.map((c) => c.name).join('\u0001')}|${names.join('\u0001')}|${marked.join('\u0001')}`;
   if (gutterMemo.key === key) return gutterMemo.w;
   ctx.save();
   ctx.font = P.font(compact ? 9.5 : 12, 400);
@@ -334,10 +333,11 @@ function gutterWidth(ctx, chans, names = []) {
   if (!compact) {
     ctx.font = P.font(11, 400);
     for (const nm of names) w = Math.max(w, ctx.measureText(nm).width + 16);
+    for (const nm of marked) w = Math.max(w, ctx.measureText(nm).width + 16 + P.MARK_W);   // names behind the model's mark
   }
   ctx.restore();
   const [lo, hi] = compact ? [40, 68] : [60, 120];
-  gutterMemo = { key, w: clamp(Math.ceil(w), lo, hi) };
+  gutterMemo = { key, w: clamp(Math.ceil(w), lo, hi + (marked.length && !compact ? P.MARK_W : 0)) };
   return gutterMemo.w;
 }
 

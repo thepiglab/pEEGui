@@ -530,13 +530,25 @@ export function drawAnnotationLanes(ctx, L, v, pal, ann, hover) {
   }
 }
 
-function laneName(ctx, L, pal, name, y, color = null) {
+function laneName(ctx, L, pal, name, y, color = null, mark = false) {
   ctx.fillStyle = color || pal.muted;
   ctx.font = font(L.compact ? 8.5 : 11, 400);
   ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
   const xr = L.gutter.x1 - (L.compact ? 4 : 10);
-  ctx.fillText(fitText2(ctx, name, xr - 2), xr, y + 0.5);
+  const room = xr - 2 - (mark ? MARK_W : 0);
+  const text = fitText2(ctx, name, room);
+  ctx.fillText(text, xr, y + 0.5);
+  if (mark) modelMark(ctx, L, pal, xr - ctx.measureText(text).width - MARK_W / 2 - 1, y);
   ctx.textAlign = 'left';
+}
+
+/** The model's mark: a small accent dot before every prediction lane or row name, so a head named after a
+ * dataset never reads as an annotation track. MARK_W is the room it takes before the name. */
+export const MARK_W = 9;
+function modelMark(ctx, L, pal, x, y) {
+  const s = snapper(L.dpr);
+  ctx.fillStyle = pal.accent;
+  ctx.beginPath(); ctx.arc(s.edge(x), s.edge(y) + 0.5 / L.dpr, L.compact ? 1.75 : 2.25, 0, Math.PI * 2); ctx.fill();
 }
 
 function drawHypnogram(ctx, L, v, pal, ann, tr, lane, items) {
@@ -1147,8 +1159,11 @@ export function drawTrends(ctx, L, v, pal, duration, sc) {
     ctx.save();
     ctx.globalAlpha = k * nameAlpha;
     ctx.font = nameFont; ctx.fillStyle = pal.muted; ctx.textAlign = 'right';
-    const name = isPredRow(r.id) ? (sc.pred ? sc.pred.nameOf(r.id) : '') : trendRow(r.id).label;
-    ctx.fillText(fitText2(ctx, name, xr - 2), xr, (r.y0 + r.y1) / 2 + 0.5);
+    const pred = isPredRow(r.id);
+    const name = pred ? (sc.pred ? sc.pred.nameOf(r.id) : '') : trendRow(r.id).label;
+    const text = fitText2(ctx, name, xr - 2 - (pred ? MARK_W : 0));
+    ctx.fillText(text, xr, (r.y0 + r.y1) / 2 + 0.5);
+    if (pred && text) modelMark(ctx, L, pal, xr - ctx.measureText(text).width - MARK_W / 2 - 1, (r.y0 + r.y1) / 2);
     ctx.restore();
   });
   ctx.globalAlpha = 1;
@@ -1372,8 +1387,12 @@ export function paintPrediction(ctx, L, pal, ps, item, box, xAt, { lane = true, 
     }
     ctx.strokeStyle = rgba(pal.muted, 0.7); ctx.lineWidth = s.px; ctx.stroke();
   }
+  // Probability, not a label: each window is a soft area up to its probability with a crisp edge on top (cap),
+  // drawn over a faint baseline, so a lane reads as a chart of the model's output rather than a bar of events.
+  const cap = Math.max(s.px, s.edge(1.5));
   const pairMid = s.line((top + bot) / 2);
   if (head.kind === 'pair') { ctx.fillStyle = rgba(pal.ink, 0.18); ctx.fillRect(box.x0, pairMid - s.px / 2, box.x1 - box.x0, s.px); }
+  else if (head.kind !== 'stages') { ctx.fillStyle = pal.gridStrong; ctx.fillRect(box.x0, s.edge(bot), box.x1 - box.x0, s.px); }
   for (const w of set.cells(key)) {
     const [xa, xb] = cellX(w);
     if (xb < vis0 || xa > vis1) continue;
@@ -1384,25 +1403,40 @@ export function paintPrediction(ctx, L, pal, ps, item, box, xAt, { lane = true, 
     const a = base * f;
     const wd = xb - xa;
     if (head.kind === 'binary') {
-      const p1 = pr[1];
-      const hgt = Math.max(s.px, p1 * hh);
-      ctx.fillStyle = rgba(tok(head.tokens[1]), (p1 >= mark ? 0.9 : 0.38) * a);
-      ctx.fillRect(xa, s.edge(bot - hgt), wd, bot - s.edge(bot - hgt));
+      const p1 = pr[1], on = p1 >= mark, col = tok(head.tokens[1]);
+      const yb = s.edge(bot), yt = Math.min(s.edge(bot - p1 * hh), yb - s.px);   // never less than a device pixel
+      ctx.fillStyle = rgba(col, (on ? 0.42 : 0.16) * a);
+      ctx.fillRect(xa, yt, wd, yb - yt);
+      ctx.fillStyle = rgba(col, (on ? 1 : 0.55) * a);
+      ctx.fillRect(xa, yt, wd, Math.min(cap, yb - yt));
     } else if (head.kind === 'pair') {
       const up = pr[0] >= pr[1];
       const mag = Math.abs(pr[1] - 0.5) * 2 * ((bot - top) / 2);
       const g = ps.gate ? ps.gate(item, w) : true;
-      ctx.fillStyle = rgba(tok(head.tokens[up ? 0 : 1]), (g ? 0.9 : 0.38) * a);
-      const hgt = Math.max(s.px, mag);
+      const col = tok(head.tokens[up ? 0 : 1]);
+      const hgt = Math.max(s.px, s.edge(mag));
+      ctx.fillStyle = rgba(col, (g ? 0.42 : 0.16) * a);
       if (up) ctx.fillRect(xa, pairMid - hgt, wd, hgt); else ctx.fillRect(xa, pairMid, wd, hgt);
+      ctx.fillStyle = rgba(col, (g ? 1 : 0.55) * a);
+      const ch = Math.min(cap, hgt);
+      if (up) ctx.fillRect(xa, pairMid - hgt, wd, ch); else ctx.fillRect(xa, pairMid + hgt - ch, wd, ch);
     } else if (head.kind === 'stacked') {
-      let yy = bot;
+      // The classes stacked up from the baseline; the none class is left empty, so the height is the chance of
+      // any finding. The top class is the strongest colour and carries the cap.
+      const top1 = argmax(pr);
+      let yy = bot, yCap = null, cCap = -1;
       for (let c = 0; c < pr.length; c++) {
+        if (c === head.noneClass) continue;
         const sh = pr[c] * hh;
         if (sh <= 0) continue;
-        ctx.fillStyle = rgba(tok(head.tokens[c]), (c === head.noneClass ? 0.28 : 0.9) * a);
+        ctx.fillStyle = rgba(tok(head.tokens[c]), (c === top1 ? 0.5 : 0.22) * a);
         ctx.fillRect(xa, yy - sh, wd, sh + 0.2);
+        if (c === top1) { yCap = yy - sh; cCap = c; }
         yy -= sh;
+      }
+      if (cCap >= 0) {
+        ctx.fillStyle = rgba(tok(head.tokens[cCap]), a);
+        ctx.fillRect(xa, s.edge(yCap), wd, Math.min(cap, Math.max(s.px, pr[cCap] * hh)));
       }
     } else if (head.kind === 'stages') {
       const c = argmax(pr);
@@ -1460,8 +1494,16 @@ export function drawPredictionLanes(ctx, L, v, pal, ps) {
     const k = clamp(h / (lane.full || h), 0, 1);
     ctx.save();
     ctx.globalAlpha = k;
+    // The whole model block (header and lanes) sits on one faint accent wash, gutter included, so it reads as
+    // one region apart from the annotation lanes above it.
+    ctx.fillStyle = rgba(pal.accent, pal.dark ? 0.06 : 0.04);
+    ctx.fillRect(L.gutter.x0, s.edge(lane.y0), L.plot.x1 - L.gutter.x0, s.edge(lane.y1) - s.edge(lane.y0));
     if (lane.id === 'pred') {
-      laneName(ctx, L, pal, 'Model', ym, pal.faint);
+      ctx.save();
+      ctx.font = font(L.compact ? 8.5 : 11, 600); ctx.fillStyle = pal.accent;
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText('Model', L.gutter.x1 - (L.compact ? 4 : 10), ym + 0.5);
+      ctx.restore();
       ctx.save();
       ctx.beginPath(); ctx.rect(L.plot.x0, lane.y0, L.plot.w, h); ctx.clip();
       ctx.font = font(10.5, 400); ctx.fillStyle = pal.faint; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
@@ -1476,14 +1518,14 @@ export function drawPredictionLanes(ctx, L, v, pal, ps) {
         ctx.textAlign = 'right'; ctx.fillText('!', right, ym + 0.5); ctx.textAlign = 'left';
       }
       ctx.restore();
-      ctx.fillStyle = pal.grid; ctx.fillRect(L.plot.x0, s.line(lane.y0) - s.px / 2, L.plot.w, s.px);
+      ctx.fillStyle = rgba(pal.accent, 0.28); ctx.fillRect(L.gutter.x0, s.line(lane.y0) - s.px / 2, L.plot.x1 - L.gutter.x0, s.px);
       ctx.restore();
       continue;
     }
     const item = ps.byId.get(lane.id);
     if (item) {
       if (paintPrediction(ctx, L, pal, ps, item, { x0: L.plot.x0, x1: L.plot.x1, y0: lane.y0, y1: lane.y1 }, xAt, { lane: true, makeCanvas: ps.makeCanvas })) animating = true;
-      laneName(ctx, L, pal, L.compact ? item.head.name.split(' ')[0] : item.head.name, ym);
+      laneName(ctx, L, pal, L.compact ? item.head.name.split(' ')[0] : item.head.name, ym, null, true);
       // The hovered (or pinned) window: a 1 px accent frame over this head's own cell.
       const t = ps.hoverT;
       const set = ps.set;
