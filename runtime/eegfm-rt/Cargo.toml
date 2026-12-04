@@ -11,3 +11,5 @@ publish = false
 # macOS only: float32 matrix multiplies of nn.Linear through Apple Accelerate (cblas_sgemm, which uses the matrix
 # coprocessor) instead of the NEON kernels (f32 bundles, and f16 bundles converted at load)
 accelerate = []
+# x86-64 only: compile AVX-512F + AVX-512 VNNI inline-asm kernels (guarded by runtime CPUID detection, works on stable rustc 1.87+)
+avx512 = []

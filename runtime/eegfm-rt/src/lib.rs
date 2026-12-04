@@ -22,24 +22,29 @@ pub mod json;
 pub mod kernels;
 pub mod load;
 pub mod model;
+pub mod model_flow;
 pub mod model_v2;
 pub mod npz;
 pub mod par;
 pub mod preprocess;
 pub mod qgemm;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod qgemm_opt;
 pub mod scratch;
 pub mod sha256;
 
 pub use model::{Encoder, LoadOptions, Meta, Trace, Work};
+pub use model_flow::{EncoderFlow, MetaFlow, TraceFlow, WorkFlow};
 pub use model_v2::{EncoderV2, MetaV2, TraceV2, WorkV2};
 
 use load::{Store, StreamLoader};
 
-/// An encoder of either architecture (bundle meta "arch": "hnet" / absent = V1, "v2" = V2) with its working
-/// buffers: what the WebAssembly bindings use, so they need not know which one a bundle holds.
+/// An encoder of any architecture (bundle meta "arch": "hnet" / absent = V1, "v2" = V2, "peeg_flow" = pEEG-Flow)
+/// with its working buffers: what the WebAssembly bindings use, so they need not know which one a bundle holds.
 pub enum Model {
     V1(Box<Encoder>, Work),
     V2(Box<EncoderV2>, WorkV2),
+    Flow(Box<EncoderFlow>, WorkFlow),
 }
 
 fn arch_of(meta: &str) -> String {
@@ -52,6 +57,7 @@ fn arch_of(meta: &str) -> String {
 impl Model {
     fn from_store(l: &Store, meta: &str) -> Result<Model, Error> {
         match arch_of(meta).as_str() {
+            "peeg_flow" => Ok(Model::Flow(Box::new(EncoderFlow::from_store(l, meta)?), WorkFlow::default())),
             "v2" => Ok(Model::V2(Box::new(EncoderV2::from_store(l, meta)?), WorkV2::default())),
             "hnet" => Ok(Model::V1(Box::new(Encoder::from_store(l, meta)?), Work::default())),
             a => Err(Error::Format(format!("unsupported arch {a}"))),
@@ -82,42 +88,49 @@ impl Model {
         match self {
             Model::V1(..) => "hnet",
             Model::V2(..) => "v2",
+            Model::Flow(..) => "peeg_flow",
         }
     }
     pub fn d_model(&self) -> usize {
         match self {
             Model::V1(e, _) => e.meta.d_main,
             Model::V2(e, _) => e.meta.d_main,
+            Model::Flow(e, _) => e.meta.d_main,
         }
     }
     pub fn depth(&self) -> usize {
         match self {
             Model::V1(e, _) => e.meta.main_depth,
             Model::V2(e, _) => e.meta.main_depth,
+            Model::Flow(e, _) => e.meta.main_depth,
         }
     }
     pub fn n_params(&self) -> usize {
         match self {
             Model::V1(e, _) => e.meta.n_params,
             Model::V2(e, _) => e.meta.n_params,
+            Model::Flow(e, _) => e.meta.n_params,
         }
     }
     pub fn format(&self) -> &str {
         match self {
             Model::V1(e, _) => &e.meta.format,
             Model::V2(e, _) => &e.meta.format,
+            Model::Flow(e, _) => &e.meta.format,
         }
     }
     pub fn vocab(&self) -> &[String] {
         match self {
             Model::V1(e, _) => &e.meta.vocab,
             Model::V2(e, _) => &e.meta.vocab,
+            Model::Flow(e, _) => &e.meta.vocab,
         }
     }
     pub fn meta_json(&self) -> &str {
         match self {
             Model::V1(e, _) => &e.meta.json,
             Model::V2(e, _) => &e.meta.json,
+            Model::Flow(e, _) => &e.meta.json,
         }
     }
     /// x [C * T] (preprocessed), channel ids [C] -> out [(C + 1) * D] (per-channel rows, then pooled).
@@ -125,31 +138,36 @@ impl Model {
         match self {
             Model::V1(e, w) => e.embed(x, ch, t, w, out),
             Model::V2(e, w) => e.embed(x, ch, t, w, out),
+            Model::Flow(e, w) => e.embed(x, ch, t, w, out),
         }
     }
-    /// V2 only: explicit electrode coordinates [C * 6] instead of channel ids.
+    /// V2 and pEEG-Flow: explicit electrode coordinates [C * 6] instead of channel ids.
     pub fn embed_coords(&mut self, x: &[f32], coords: &[f32], t: usize, out: &mut [f32]) -> Result<(), Error> {
         match self {
             Model::V1(..) => Err(Error::Input("this encoder (V1) reads channel ids, not coordinates".into())),
             Model::V2(e, w) => e.embed_coords(x, coords, t, w, out),
+            Model::Flow(e, w) => e.embed_coords(x, coords, t, w, out),
         }
     }
     pub fn flops(&self, c: usize, t: usize) -> f64 {
         match self {
             Model::V1(e, _) => e.flops(c, t),
             Model::V2(e, _) => e.flops(c, t),
+            Model::Flow(e, _) => e.flops(c, t),
         }
     }
     pub fn weight_bytes(&self) -> usize {
         match self {
             Model::V1(e, _) => e.weight_bytes(),
             Model::V2(e, _) => e.weight_bytes(),
+            Model::Flow(e, _) => e.weight_bytes(),
         }
     }
     pub fn work_bytes(&self) -> usize {
         match self {
             Model::V1(_, w) => w.bytes(),
             Model::V2(_, w) => w.bytes(),
+            Model::Flow(_, w) => w.bytes(),
         }
     }
 }

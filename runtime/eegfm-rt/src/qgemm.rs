@@ -221,6 +221,214 @@ unsafe fn dot7f<const R: usize>(xq: *const u8, xs: usize, nq: usize, w: *const i
     }
 }
 
+/// Prepacked 4-depth quads + per-G7-group column sums for the 7-bit dot path, computed lazily once on first use
+/// (zero memory when dot7 is off; zero per-call repacking on native when dot7 is on).
+#[derive(Clone, Debug, Default)]
+pub struct Q7Cache {
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: std::sync::Arc<std::sync::OnceLock<Q7Packed>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::qgemm_opt::{attention_q8_par, forward_conv_k7_q7, forward_down_k4_q7};
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Q7Cache {
+    pub(crate) fn get_or_init(&self, q: &[i8], k: usize, n: usize) -> &Q7Packed {
+        self.inner.get_or_init(|| build_q7(q, k, n))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct Q7Packed {
+    pub(crate) nq: usize,
+    pub(crate) ng: usize,
+    pub(crate) quads: Vec<i8>,
+    pub(crate) cs: Vec<[i32; NR]>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_q7(q: &[i8], k: usize, n: usize) -> Q7Packed {
+    let np = n.div_ceil(NR);
+    let nq = k.div_ceil(4);
+    let ng = k.div_ceil(G7);
+    let mut out_q = vec![0i8; np * nq * 4 * NR];
+    let mut out_cs = vec![[0i32; NR]; np * ng];
+    for jp in 0..np {
+        let base_in = jp * k * NR;
+        let base_q = jp * nq * 4 * NR;
+        let base_cs = jp * ng;
+        for g in 0..nq {
+            let gi = (4 * g) / G7;
+            for e in 0..4 {
+                let kk = 4 * g + e;
+                if kk < k {
+                    let row = &q[base_in + kk * NR..base_in + (kk + 1) * NR];
+                    for c in 0..NR {
+                        let v = row[c];
+                        out_q[base_q + (g * NR + c) * 4 + e] = v;
+                        out_cs[base_cs + gi][c] += v as i32;
+                    }
+                }
+            }
+        }
+    }
+    Q7Packed { nq, ng, quads: out_q, cs: out_cs }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot_lane<const LANE: u32>(mut acc: std::arch::aarch64::int32x4_t, w: std::arch::aarch64::int8x16_t,
+                                     x: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int32x4_t {
+    match LANE {
+        0 => core::arch::asm!("sdot {a:v}.4s, {w:v}.16b, {x:v}.4b[0]", a = inout(vreg) acc, w = in(vreg) w, x = in(vreg_low16) x, options(pure, nomem, nostack)),
+        1 => core::arch::asm!("sdot {a:v}.4s, {w:v}.16b, {x:v}.4b[1]", a = inout(vreg) acc, w = in(vreg) w, x = in(vreg_low16) x, options(pure, nomem, nostack)),
+        2 => core::arch::asm!("sdot {a:v}.4s, {w:v}.16b, {x:v}.4b[2]", a = inout(vreg) acc, w = in(vreg) w, x = in(vreg_low16) x, options(pure, nomem, nostack)),
+        _ => core::arch::asm!("sdot {a:v}.4s, {w:v}.16b, {x:v}.4b[3]", a = inout(vreg) acc, w = in(vreg) w, x = in(vreg_low16) x, options(pure, nomem, nostack)),
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot_vec(mut acc: std::arch::aarch64::int32x4_t, w: std::arch::aarch64::int8x16_t,
+                   x: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int32x4_t {
+    core::arch::asm!("sdot {a:v}.4s, {w:v}.16b, {x:v}.16b", a = inout(vreg) acc, w = in(vreg) w, x = in(vreg) x, options(pure, nomem, nostack));
+    acc
+}
+
+/// Native AArch64 NEON `+dotprod` fused kernel over all G7 groups of a KC block:
+/// 16 int8 MACs per `sdot` instruction; xq bytes are in 0..=127 so signed == unsigned.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot7f_aarch64<const R: usize>(xq: *const u8, xs: usize, nq: usize, w: *const i8, cs: &[[i32; NR]],
+                                        sxr: [*const f32; R], out: &mut [[f32; NR]; R]) {
+    use std::arch::aarch64::*;
+    let qg = G7 / 4; // 16 quads per group
+    let zf = vdupq_n_f32(0.0);
+    let mut f = [[zf; 4]; R];
+    let mut wp = w;
+    let mut g = 0usize;
+    while g * qg < nq {
+        let nqg = qg.min(nq - g * qg);
+        let zi = vdupq_n_s32(0);
+        let mut a = [[zi; 4]; R];
+        let mut q = 0usize;
+        let xbase = g * G7;
+        while q + 4 <= nqg {
+            let mut xv = [vdupq_n_s8(0); R];
+            for r in 0..R {
+                xv[r] = vld1q_s8(xq.add(r * xs + xbase + 4 * q) as *const i8);
+            }
+            macro_rules! step {
+                ($lane:literal) => {{
+                    let w0 = vld1q_s8(wp);
+                    let w1 = vld1q_s8(wp.add(16));
+                    let w2 = vld1q_s8(wp.add(32));
+                    let w3 = vld1q_s8(wp.add(48));
+                    for r in 0..R {
+                        a[r][0] = sdot_lane::<$lane>(a[r][0], w0, xv[r]);
+                        a[r][1] = sdot_lane::<$lane>(a[r][1], w1, xv[r]);
+                        a[r][2] = sdot_lane::<$lane>(a[r][2], w2, xv[r]);
+                        a[r][3] = sdot_lane::<$lane>(a[r][3], w3, xv[r]);
+                    }
+                    wp = wp.add(64);
+                }};
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+            q += 4;
+        }
+        while q < nqg {
+            let w0 = vld1q_s8(wp);
+            let w1 = vld1q_s8(wp.add(16));
+            let w2 = vld1q_s8(wp.add(32));
+            let w3 = vld1q_s8(wp.add(48));
+            for r in 0..R {
+                let word = std::ptr::read_unaligned(xq.add(r * xs + xbase + 4 * q) as *const i32);
+                let xv = vreinterpretq_s8_s32(vdupq_n_s32(word));
+                a[r][0] = sdot_vec(a[r][0], w0, xv);
+                a[r][1] = sdot_vec(a[r][1], w1, xv);
+                a[r][2] = sdot_vec(a[r][2], w2, xv);
+                a[r][3] = sdot_vec(a[r][3], w3, xv);
+            }
+            wp = wp.add(64);
+            q += 1;
+        }
+        let cp = cs[g].as_ptr();
+        let z0 = vshlq_n_s32::<6>(vld1q_s32(cp));
+        let z1 = vshlq_n_s32::<6>(vld1q_s32(cp.add(4)));
+        let z2 = vshlq_n_s32::<6>(vld1q_s32(cp.add(8)));
+        let z3 = vshlq_n_s32::<6>(vld1q_s32(cp.add(12)));
+        for r in 0..R {
+            let sc = vdupq_n_f32(*sxr[r].add(g));
+            f[r][0] = vfmaq_f32(f[r][0], vcvtq_f32_s32(vsubq_s32(a[r][0], z0)), sc);
+            f[r][1] = vfmaq_f32(f[r][1], vcvtq_f32_s32(vsubq_s32(a[r][1], z1)), sc);
+            f[r][2] = vfmaq_f32(f[r][2], vcvtq_f32_s32(vsubq_s32(a[r][2], z2)), sc);
+            f[r][3] = vfmaq_f32(f[r][3], vcvtq_f32_s32(vsubq_s32(a[r][3], z3)), sc);
+        }
+        g += 1;
+    }
+    for r in 0..R {
+        let o = out[r].as_mut_ptr();
+        vst1q_f32(o, f[r][0]);
+        vst1q_f32(o.add(4), f[r][1]);
+        vst1q_f32(o.add(8), f[r][2]);
+        vst1q_f32(o.add(12), f[r][3]);
+    }
+}
+
+/// Native x86-64 AVX2 + FMA fused kernel over all G7 groups of a KC block:
+/// `maddubs_epi16` (u8 * i8 -> i16 pairs, max 2*127*127 = 32258 < 32767) + `madd_epi16(..., 1)` -> 8 x i32 lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot7f_x86_avx2<const R: usize>(xq: *const u8, xs: usize, nq: usize, w: *const i8, cs: &[[i32; NR]],
+                                         sxr: [*const f32; R], out: &mut [[f32; NR]; R]) {
+    use std::arch::x86_64::*;
+    let qg = G7 / 4;
+    let zf = _mm256_setzero_ps();
+    let ones = _mm256_set1_epi16(1);
+    let mut f = [[zf; 2]; R];
+    let mut wp = w;
+    let mut g = 0usize;
+    while g * qg < nq {
+        let nqg = qg.min(nq - g * qg);
+        let zi = _mm256_setzero_si256();
+        let mut a = [[zi; 2]; R];
+        let xbase = g * G7;
+        for q in 0..nqg {
+            let w0 = _mm256_loadu_si256(wp as *const __m256i);
+            let w1 = _mm256_loadu_si256(wp.add(32) as *const __m256i);
+            for r in 0..R {
+                let word = std::ptr::read_unaligned(xq.add(r * xs + xbase + 4 * q) as *const i32);
+                let xv = _mm256_set1_epi32(word);
+                let p0 = _mm256_maddubs_epi16(xv, w0);
+                let p1 = _mm256_maddubs_epi16(xv, w1);
+                a[r][0] = _mm256_add_epi32(a[r][0], _mm256_madd_epi16(p0, ones));
+                a[r][1] = _mm256_add_epi32(a[r][1], _mm256_madd_epi16(p1, ones));
+            }
+            wp = wp.add(64);
+        }
+        let cp = cs[g].as_ptr();
+        let z0 = _mm256_slli_epi32::<6>(_mm256_loadu_si256(cp as *const __m256i));
+        let z1 = _mm256_slli_epi32::<6>(_mm256_loadu_si256(cp.add(8) as *const __m256i));
+        for r in 0..R {
+            let sc = _mm256_broadcast_ss(&*sxr[r].add(g));
+            f[r][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a[r][0], z0)), sc, f[r][0]);
+            f[r][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a[r][1], z1)), sc, f[r][1]);
+        }
+        g += 1;
+    }
+    for r in 0..R {
+        let o = out[r].as_mut_ptr();
+        _mm256_storeu_ps(o, f[r][0]);
+        _mm256_storeu_ps(o.add(8), f[r][1]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn block7<const R: usize>(xq: &[u8], xs: usize, sx: &[f32], ng_row: usize, i: usize, k0: usize, nq: usize,
@@ -230,6 +438,8 @@ unsafe fn block7<const R: usize>(xq: &[u8], xs: usize, sx: &[f32], ng_row: usize
     assert!((i + R - 1) * ys + j0 + nc <= ylen);
     let qg = G7 / 4; // quads per group
     let mut f = [[0f32; NR]; R];
+    #[allow(unused_mut, unused_assignments)]
+    let mut done = false;
     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     {
         let mut sxr = [std::ptr::null::<f32>(); R];
@@ -238,23 +448,43 @@ unsafe fn block7<const R: usize>(xq: &[u8], xs: usize, sx: &[f32], ng_row: usize
         }
         assert!(sx.len() >= (i + R - 1) * ng_row + k0 / G7 + nq.div_ceil(qg));
         dot7f::<R>(xq.as_ptr().add(i * xs + k0), xs, nq, w.as_ptr(), cs, sxr, &mut f);
+        done = true;
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
-    let mut s = [[0i32; NR]; R];
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
-    let mut g = 0;
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
-    while g * qg < nq {
-        let nqg = qg.min(nq - g * qg);
-        dot7k::<R>(xq.as_ptr().add(i * xs + k0 + g * G7), xs, nqg, w.as_ptr().add(g * qg * 4 * NR), &mut s);
-        let gi = k0 / G7 + g;
+    #[cfg(target_arch = "aarch64")]
+    if !done && std::arch::is_aarch64_feature_detected!("dotprod") {
+        let mut sxr = [std::ptr::null::<f32>(); R];
         for r in 0..R {
-            let sc = sx[(i + r) * ng_row + gi];
-            for c in 0..NR {
-                f[r][c] += (s[r][c] - Z7 * cs[g][c]) as f32 * sc;
-            }
+            sxr[r] = sx.as_ptr().add((i + r) * ng_row + k0 / G7);
         }
-        g += 1;
+        assert!(sx.len() >= (i + R - 1) * ng_row + k0 / G7 + nq.div_ceil(qg));
+        dot7f_aarch64::<R>(xq.as_ptr().add(i * xs + k0), xs, nq, w.as_ptr(), cs, sxr, &mut f);
+        done = true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !done && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        let mut sxr = [std::ptr::null::<f32>(); R];
+        for r in 0..R {
+            sxr[r] = sx.as_ptr().add((i + r) * ng_row + k0 / G7);
+        }
+        assert!(sx.len() >= (i + R - 1) * ng_row + k0 / G7 + nq.div_ceil(qg));
+        dot7f_x86_avx2::<R>(xq.as_ptr().add(i * xs + k0), xs, nq, w.as_ptr(), cs, sxr, &mut f);
+        done = true;
+    }
+    if !done {
+        let mut s = [[0i32; NR]; R];
+        let mut g = 0;
+        while g * qg < nq {
+            let nqg = qg.min(nq - g * qg);
+            dot7k::<R>(xq.as_ptr().add(i * xs + k0 + g * G7), xs, nqg, w.as_ptr().add(g * qg * 4 * NR), &mut s);
+            let gi = k0 / G7 + g;
+            for r in 0..R {
+                let sc = sx[(i + r) * ng_row + gi];
+                for c in 0..NR {
+                    f[r][c] += (s[r][c] - Z7 * cs[g][c]) as f32 * sc;
+                }
+            }
+            g += 1;
+        }
     }
     for r in 0..R {
         let row = std::slice::from_raw_parts_mut(y.add((i + r) * ys + j0), nc);
@@ -275,10 +505,11 @@ unsafe fn block7<const R: usize>(xq: &[u8], xs: usize, sx: &[f32], ng_row: usize
 #[allow(clippy::too_many_arguments)]
 unsafe fn range7(xq: &[u8], kp: usize, sx: &[f32], m: usize, k: usize, n: usize, q: &[i8], scale: &[f32],
                  bias: &[f32], y: *mut f32, ylen: usize, ys: usize, acc: bool, jp0: usize, jp1: usize,
+                 #[cfg(not(target_arch = "wasm32"))] pre: Option<&Q7Packed>,
                  buf: &mut (Vec<i8>, Vec<[i32; NR]>)) {
     let ngr = kp / G7;
-    // 3 rows: 12 int32 + 12 f32 accumulators + 4 weight vectors fit ARM's 32 vector registers
-    const R: usize = 3;
+    // 3 rows on aarch64/wasm (31/32 NEON regs); 2 rows on x86_64 (AVX2 has 16 YMM regs)
+    const R: usize = if cfg!(target_arch = "x86_64") { 2 } else { 3 };
     let mut i0 = 0;
     while i0 < m {
         let mi = MC.min(m - i0);
@@ -288,9 +519,25 @@ unsafe fn range7(xq: &[u8], kp: usize, sx: &[f32], m: usize, k: usize, n: usize,
             let nq = kc.div_ceil(4);
             let first = k0 == 0;
             for jp in jp0..jp1 {
-                let (wb, cs) = (&mut buf.0, &mut buf.1);
-                quads(q, k, jp, k0, kc, wb, cs);
-                let w = &wb[..nq * 4 * NR];
+                let (w, cs): (&[i8], &[[i32; NR]]) = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(p) = pre {
+                        let q_off = (jp * p.nq + k0 / 4) * 4 * NR;
+                        let c_off = jp * p.ng + k0 / G7;
+                        let ng_blk = kc.div_ceil(G7);
+                        (&p.quads[q_off..q_off + nq * 4 * NR], &p.cs[c_off..c_off + ng_blk])
+                    } else {
+                        let (wb, csb) = (&mut buf.0, &mut buf.1);
+                        quads(q, k, jp, k0, kc, wb, csb);
+                        (&wb[..nq * 4 * NR], &csb[..])
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let (wb, csb) = (&mut buf.0, &mut buf.1);
+                        quads(q, k, jp, k0, kc, wb, csb);
+                        (&wb[..nq * 4 * NR], &csb[..])
+                    }
+                };
                 let sw = &scale[jp * NR..jp * NR + NR];
                 let b = if first && !bias.is_empty() { Some(&bias[jp * NR..jp * NR + NR]) } else { None };
                 let (j0, nc) = (jp * NR, (n - jp * NR).min(NR));
@@ -314,10 +561,20 @@ unsafe fn range7(xq: &[u8], kp: usize, sx: &[f32], m: usize, k: usize, n: usize,
 
 #[allow(clippy::too_many_arguments)]
 fn forward7(x: &[f32], xs: usize, m: usize, k: usize, n: usize, q: &[i8], scale: &[f32], bias: &[f32],
-            y: &mut [f32], ys: usize, acc: bool, par: bool) {
+            y: &mut [f32], ys: usize, acc: bool, par: bool, cache: Option<&Q7Cache>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(c) = cache {
+        let pre = c.get_or_init(q, k, n);
+        crate::qgemm_opt::forward7_fast(x, xs, m, k, n, pre, scale, bias, y, ys, acc, par);
+        return;
+    }
     let kp = k.div_ceil(G7) * G7;
     let ng = kp / G7;
     let np = n.div_ceil(NR);
+    #[cfg(not(target_arch = "wasm32"))]
+    let pre: Option<&Q7Packed> = cache.map(|c| c.inner.get_or_init(|| build_q7(q, k, n)));
+    #[cfg(target_arch = "wasm32")]
+    let _ = cache;
     QX7.with(|cell| {
         let mut g = cell.borrow_mut();
         let (xq, sx) = &mut *g;
@@ -351,12 +608,14 @@ fn forward7(x: &[f32], xs: usize, m: usize, k: usize, n: usize, q: &[i8], scale:
             par::par_for(tasks, &|i| {
                 let (jp0, jp1) = (i * np / tasks, (i + 1) * np / tasks);
                 QP7.with(|b| unsafe {
-                    range7(xq, kp, sx, m, k, n, q, scale, bias, yp.get(), ylen, ys, acc, jp0, jp1, &mut b.borrow_mut())
+                    range7(xq, kp, sx, m, k, n, q, scale, bias, yp.get(), ylen, ys, acc, jp0, jp1,
+                           #[cfg(not(target_arch = "wasm32"))] pre, &mut b.borrow_mut())
                 });
             });
         } else {
             QP7.with(|b| unsafe {
-                range7(xq, kp, sx, m, k, n, q, scale, bias, yp.get(), ylen, ys, acc, 0, np, &mut b.borrow_mut())
+                range7(xq, kp, sx, m, k, n, q, scale, bias, yp.get(), ylen, ys, acc, 0, np,
+                       #[cfg(not(target_arch = "wasm32"))] pre, &mut b.borrow_mut())
             });
         }
     });
@@ -541,11 +800,18 @@ unsafe fn range(xq: &[i16], kp: usize, sx: &[f32], m: usize, k: usize, n: usize,
 #[allow(clippy::too_many_arguments)]
 pub fn forward(x: &[f32], xs: usize, m: usize, k: usize, n: usize, q: &[i8], scale: &[f32], bias: &[f32],
                y: &mut [f32], ys: usize, acc: bool, par: bool, role: u8) {
+    forward_cached(x, xs, m, k, n, q, scale, bias, y, ys, acc, par, role, None)
+}
+
+/// As `forward`, reusing a prepacked `Q7Cache` when the 7-bit dot path is active.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_cached(x: &[f32], xs: usize, m: usize, k: usize, n: usize, q: &[i8], scale: &[f32], bias: &[f32],
+                      y: &mut [f32], ys: usize, acc: bool, par: bool, role: u8, cache: Option<&Q7Cache>) {
     if m == 0 {
         return;
     }
     if dot7() && DOT7_ROLES.load(Ordering::Relaxed) & role != 0 {
-        return forward7(x, xs, m, k, n, q, scale, bias, y, ys, acc, par);
+        return forward7(x, xs, m, k, n, q, scale, bias, y, ys, acc, par, cache);
     }
     let kp = k + (k & 1);
     let np = n.div_ceil(NR);

@@ -126,9 +126,122 @@ mod imp {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+    use std::sync::{Condvar, Mutex, OnceLock};
 
     static THREADS: AtomicUsize = AtomicUsize::new(1);
+
+    thread_local! {
+        static IN_POOL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    type Task<'a> = &'a (dyn Fn(usize) + Sync);
+
+    const IDX_BITS: u32 = 20;
+    const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
+    const GEN_MASK: u64 = (1 << 24) - 1;
+
+    #[inline]
+    fn gen_of(v: u64) -> u64 {
+        v >> (2 * IDX_BITS)
+    }
+
+    struct Pool {
+        state: AtomicU64,
+        active: AtomicUsize,
+        done: AtomicUsize,
+        task_ptr: AtomicUsize,
+        busy: AtomicBool,
+        sleeping: AtomicUsize,
+        wake_mu: Mutex<u64>,
+        wake_cv: Condvar,
+        spawned: Mutex<usize>,
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+
+    fn pool() -> &'static Pool {
+        POOL.get_or_init(|| Pool {
+            state: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            task_ptr: AtomicUsize::new(0),
+            busy: AtomicBool::new(false),
+            sleeping: AtomicUsize::new(0),
+            wake_mu: Mutex::new(0),
+            wake_cv: Condvar::new(),
+            spawned: Mutex::new(0),
+        })
+    }
+
+    struct DoneGuard<'a>(&'a AtomicUsize);
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Release);
+        }
+    }
+
+    fn run_tasks(p: &Pool, g: u64) {
+        loop {
+            let v = p.state.load(Acquire);
+            let (n, i) = ((v >> IDX_BITS) & IDX_MASK, v & IDX_MASK);
+            if gen_of(v) != g || i >= n {
+                return;
+            }
+            if p.state.compare_exchange_weak(v, v + 1, AcqRel, Relaxed).is_ok() {
+                let _guard = DoneGuard(&p.done);
+                // SAFETY: caller holds `busy` and keeps the closure alive until `done == n`.
+                let f = unsafe { *(p.task_ptr.load(Acquire) as *const Task<'static>) };
+                f(i as usize);
+            }
+        }
+    }
+
+    fn worker_loop(id: usize) {
+        IN_POOL.with(|c| c.set(true));
+        let p = pool();
+        let mut seen = gen_of(p.state.load(Acquire));
+        loop {
+            let mut spins = 0u32;
+            loop {
+                let g = gen_of(p.state.load(Acquire));
+                if g != seen {
+                    seen = g;
+                    if id < p.active.load(Acquire) {
+                        run_tasks(p, g);
+                    }
+                    spins = 0;
+                    continue;
+                }
+                spins += 1;
+                if spins > 4096 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            p.sleeping.fetch_add(1, SeqCst);
+            if gen_of(p.state.load(SeqCst)) == seen {
+                let mut guard = p.wake_mu.lock().unwrap();
+                while gen_of(p.state.load(Acquire)) == seen {
+                    guard = p.wake_cv.wait(guard).unwrap();
+                }
+            }
+            p.sleeping.fetch_sub(1, SeqCst);
+        }
+    }
+
+    fn ensure_workers(need: usize) {
+        let p = pool();
+        let mut sp = p.spawned.lock().unwrap();
+        while *sp < need {
+            let id = *sp;
+            *sp += 1;
+            let _ = std::thread::Builder::new()
+                .name(format!("eegfm-w{id}"))
+                .spawn(move || worker_loop(id));
+        }
+    }
 
     pub fn set_threads(n: usize) {
         THREADS.store(n.max(1), Release);
@@ -140,26 +253,49 @@ mod imp {
 
     pub fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
         let t = threads().min(n);
-        if t <= 1 {
+        let nested = IN_POOL.with(|c| c.get());
+        if t <= 1 || n <= 1 || nested || n as u64 > IDX_MASK {
             for i in 0..n {
                 f(i);
             }
             return;
         }
-        let next = AtomicUsize::new(0);
-        let run = || loop {
-            let i = next.fetch_add(1, AcqRel);
-            if i >= n {
-                break;
+        let p = pool();
+        if p.busy.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+            for i in 0..n {
+                f(i);
             }
-            f(i);
-        };
-        std::thread::scope(|s| {
-            for _ in 1..t {
-                s.spawn(run);
+            return;
+        }
+        let workers = t - 1;
+        ensure_workers(workers);
+
+        let task: Task = f;
+        p.task_ptr.store(&task as *const Task as usize, Release);
+        p.done.store(0, Release);
+        p.active.store(workers, Release);
+        let g = (gen_of(p.state.load(Acquire)) + 1) & GEN_MASK;
+        p.state.store((g << (2 * IDX_BITS)) | ((n as u64) << IDX_BITS), SeqCst);
+        if p.sleeping.load(SeqCst) > 0 {
+            let mut guard = p.wake_mu.lock().unwrap();
+            *guard = g;
+            p.wake_cv.notify_all();
+        }
+
+        IN_POOL.with(|c| c.set(true));
+        run_tasks(p, g);
+        IN_POOL.with(|c| c.set(false));
+
+        let mut spins = 0u32;
+        while p.done.load(Acquire) < n {
+            spins += 1;
+            if spins < 4096 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
             }
-            run();
-        });
+        }
+        p.busy.store(false, Release);
     }
 }
 

@@ -16,6 +16,16 @@ runs it in the browser; the built files are committed in `../eegview/web/runtime
 | Bundles (`.npz` weights) | made from training checkpoints by a separate exporter; published on Hugging Face with each encoder |
 | Reference outputs for the equivalence tests | made by the same exporter; read from `$EEGFM_FIXTURES` (below) |
 
+## pEEG-Flow
+
+- **What** (`model_flow.rs`, meta `arch` "peeg_flow"): a 4-stage time-only U-Net over the raw waveform (200 -> 25 Hz)
+  that keeps the electrode axis, spatial attention over electrodes from their 6D coordinates, then a Transformer at
+  25 Hz; pooled to 4 Hz tokens, per channel and overall. Convolutions run as contiguous matrix taps (no im2col).
+- **Native only** (`qgemm_opt.rs`): fused 7-bit integer kernels (NEON `sdot`; AVX-512 VNNI with `--features avx512`).
+  The WebAssembly builds do not include them and run pEEG-Flow on the shared float and integer kernels.
+- **Numerics** (the 6M encoder, 3 windows; WebAssembly `simd` / `base` / `relaxed` against Python): pooled and
+  per-channel cosine 1.0000000 (f32), 0.9999999 (f16), 0.99996 (int8), 0.9999 (int8 + 7-bit path).
+
 ## V2 (EEGV2)
 
 - **Bundles**: the exporter refuses any V2 configuration the runtime does not implement. V2 bundles hold every `stem.*` tensor, `ch_pe.fc1/fc2/unk`, the Transformer and its
@@ -214,7 +224,7 @@ cd runtime && cargo test --release -- --nocapture
 ```
 
 The unit tests run anywhere. The equivalence tests (`eegfm-rt/tests/equivalence.rs` for V1, `equivalence_v2.rs` for
-V2, `preprocess.rs`) compare against Python reference outputs that are not in this repository: they read them from
+V2, `equivalence_flow.rs` for pEEG-Flow, `preprocess.rs`) compare against Python reference outputs that are not in this repository: they read them from
 the directory `$EEGFM_FIXTURES`, and without it each prints `SKIPPED` and passes (`EEGFM_REQUIRE_FIXTURES=1` makes
 that a failure).
 
@@ -222,6 +232,7 @@ that a failure).
 |---|---|
 | `v1_fixture.npz`, `v1_{f32,f16,i8}.npz` | V1: every format (f16 kept and converted at load) against Python with the same weights, to 1e-3 (actual ~5e-6) |
 | `v2_fixture.npz`, `v2_{f32,f16,i8}.npz` | V2 (a tiny random model): every format, streamed against whole-file loading, a truncated stream, 1 vs 4 threads, the integer and 7-bit paths |
+| `flow_fixture.npz`, `flow_{f32,f16,i8}.npz` | pEEG-Flow: every format against Python, streamed against whole-file loading, 1 vs 4 threads |
 | `preprocess.npz` | the preprocessing port against MNE and SciPy |
 
 Benchmarks (one thread unless `threads=n`; any bundle, e.g. one downloaded from Hugging Face):

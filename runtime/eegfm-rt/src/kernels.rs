@@ -44,6 +44,8 @@ pub struct Linear {
     pub b: Vec<f32>,
     /// role bit for the 7-bit integer path (qgemm::set_dot7_roles): 1 qkv, 2 proj, 4 mlp up, 8 mlp down, 16 other
     pub role: u8,
+    /// lazy prepacked quads + column sums for the 7-bit integer path (zero memory unless dot7 is enabled)
+    pub q7: crate::qgemm::Q7Cache,
     /// torch layout [n, k] (Accelerate builds, float32 weights only; the panels are then empty)
     #[cfg(all(feature = "accelerate", target_os = "macos"))]
     pub wt: Vec<f32>,
@@ -90,7 +92,7 @@ impl Linear {
         #[cfg(all(feature = "accelerate", target_os = "macos"))]
         {
             return Linear { k, n, w: Weights::F32(Vec::new()), b: pad_bias(bias, n),
-            role: 16, wt: weight.to_vec() };
+            role: 16, q7: Default::default(), wt: weight.to_vec() };
         }
         #[allow(unreachable_code)]
         Linear {
@@ -99,6 +101,7 @@ impl Linear {
             w: Weights::F32(pack_panels(n, k, |j, kk| weight[j * k + kk])),
             b: pad_bias(bias, n),
             role: 16,
+            q7: Default::default(),
             #[cfg(all(feature = "accelerate", target_os = "macos"))]
             wt: Vec::new(),
         }
@@ -112,6 +115,7 @@ impl Linear {
             w: Weights::F16(pack_panels(n, k, |j, kk| bits[j * k + kk])),
             b: pad_bias(bias, n),
             role: 16,
+            q7: Default::default(),
             #[cfg(all(feature = "accelerate", target_os = "macos"))]
             wt: Vec::new(),
         }
@@ -128,6 +132,7 @@ impl Linear {
             w: Weights::I8 { q: pack_panels(n, k, |j, kk| q[j * k + kk]), scale: s },
             b: pad_bias(bias, n),
             role: 16,
+            q7: Default::default(),
             #[cfg(all(feature = "accelerate", target_os = "macos"))]
             wt: Vec::new(),
         }
@@ -153,6 +158,7 @@ impl Linear {
             w,
             b: pad_bias(bias, n),
             role: 16,
+            q7: Default::default(),
             #[cfg(all(feature = "accelerate", target_os = "macos"))]
             wt: Vec::new(),
         }
@@ -166,29 +172,52 @@ impl Linear {
         self.w.bytes() + self.b.len() * 4 + extra
     }
 
-    /// `forward` with the output panels split over the thread pool (`crate::par`); bit-identical to `forward`.
+    /// `forward` with 2D (row_block, panel_block) parallelism over the thread pool (`crate::par`); bit-identical to `forward`.
     pub fn forward_par(&self, x: &[f32], xs: usize, m: usize, y: &mut [f32], ys: usize, acc: bool, tmp: &mut Vec<f32>) {
         if let Weights::I8 { q, scale } = &self.w {
             if crate::qgemm::enabled() {
-                return crate::qgemm::forward(x, xs, m, self.k, self.n, q, scale, &self.b, y, ys, acc, true, self.role);
+                return crate::qgemm::forward_cached(
+                    x, xs, m, self.k, self.n, q, scale, &self.b, y, ys, acc, true, self.role, Some(&self.q7),
+                );
             }
         }
         let np = self.n.div_ceil(NR);
         let t = crate::par::threads();
         #[cfg(all(feature = "accelerate", target_os = "macos"))]
         let t = if self.wt.is_empty() { t } else { 1 };
-        if t <= 1 || np < 2 || m == 0 {
+        if t <= 1 || m == 0 || (np < 2 && m < 64) {
             return self.forward(x, xs, m, y, ys, acc, tmp);
         }
-        // tasks of whole panels: about 3 per thread (balance) but at least 2 panels each
-        let tasks = (3 * t).min(np / 2).max(2).min(np);
         let yp = crate::par::SyncPtr::new(y);
-        crate::par::par_for(tasks, &|i| {
-            let (jp0, jp1) = (i * np / tasks, (i + 1) * np / tasks);
-            crate::scratch::with(|sc| unsafe {
-                gemm_range(x, xs, m, self.k, self.n, &self.w, &self.b, yp.ptr(), yp.len(), ys, acc, jp0, jp1, &mut sc.tmp)
+        if np >= 2 * t {
+            let tasks = (3 * t).min(np / 2).max(2).min(np);
+            crate::par::par_for(tasks, &|i| {
+                let (jp0, jp1) = (i * np / tasks, (i + 1) * np / tasks);
+                crate::scratch::with(|sc| unsafe {
+                    gemm_range(x, xs, m, self.k, self.n, &self.w, &self.b, yp.ptr(), yp.len(), ys, acc, jp0, jp1, &mut sc.tmp)
+                });
             });
-        });
+        } else {
+            // 2D (row_tile, panel_tile) tiling: keeps 32-96 cores saturated even when np is small (e.g. d0=160 -> np=10).
+            let p_blks = np.min(t).max(1);
+            let target_r = (3 * t).div_ceil(p_blks);
+            let r_blks = target_r.min(m.div_ceil(48)).max(1);
+            let total = r_blks * p_blks;
+            crate::par::par_for(total, &|idx| {
+                let ri = idx / p_blks;
+                let pi = idx % p_blks;
+                let (r0, r1) = (ri * m / r_blks, (ri + 1) * m / r_blks);
+                let (jp0, jp1) = (pi * np / p_blks, (pi + 1) * np / p_blks);
+                if r0 < r1 && jp0 < jp1 {
+                    crate::scratch::with(|sc| unsafe {
+                        gemm_range(
+                            &x[r0 * xs..], xs, r1 - r0, self.k, self.n, &self.w, &self.b,
+                            yp.ptr().add(r0 * ys), yp.len() - r0 * ys, ys, acc, jp0, jp1, &mut sc.tmp,
+                        )
+                    });
+                }
+            });
+        }
     }
 
     /// y[m x n] (row stride ys) (+)= x[m x k] (row stride xs) W^T + b. `tmp`: conversion buffer for f16 / i8 panels.
@@ -196,31 +225,37 @@ impl Linear {
     pub fn forward(&self, x: &[f32], xs: usize, m: usize, y: &mut [f32], ys: usize, acc: bool, tmp: &mut Vec<f32>) {
         #[cfg(all(feature = "accelerate", target_os = "macos"))]
         if !self.wt.is_empty() {
-            assert!(m == 0 || (x.len() >= (m - 1) * xs + self.k && y.len() >= (m - 1) * ys + self.n));
-            for r in 0..m {
-                let row = &mut y[r * ys..r * ys + self.n];
-                if self.b.is_empty() {
-                    if !acc {
-                        row.fill(0.0);
-                    }
-                } else if acc {
-                    for c in 0..self.n {
-                        row[c] += self.b[c];
-                    }
-                } else {
-                    row.copy_from_slice(&self.b[..self.n]);
-                }
+            if m == 0 {
+                return;
             }
+            assert!(x.len() >= (m - 1) * xs + self.k && y.len() >= (m - 1) * ys + self.n);
+            let beta = if self.b.is_empty() {
+                if acc { 1.0 } else { 0.0 }
+            } else {
+                for r in 0..m {
+                    let row = &mut y[r * ys..r * ys + self.n];
+                    if acc {
+                        for c in 0..self.n {
+                            row[c] += self.b[c];
+                        }
+                    } else {
+                        row.copy_from_slice(&self.b[..self.n]);
+                    }
+                }
+                1.0
+            };
             // SAFETY: shapes checked above; RowMajor = 101, NoTrans = 111, Trans = 112
             unsafe {
                 accel::cblas_sgemm(101, 111, 112, m as i32, self.n as i32, self.k as i32, 1.0, x.as_ptr(), xs as i32,
-                                   self.wt.as_ptr(), self.k as i32, 1.0, y.as_mut_ptr(), ys as i32);
+                                   self.wt.as_ptr(), self.k as i32, beta, y.as_mut_ptr(), ys as i32);
             }
             return;
         }
         if let Weights::I8 { q, scale } = &self.w {
             if crate::qgemm::enabled() {
-                return crate::qgemm::forward(x, xs, m, self.k, self.n, q, scale, &self.b, y, ys, acc, false, self.role);
+                return crate::qgemm::forward_cached(
+                    x, xs, m, self.k, self.n, q, scale, &self.b, y, ys, acc, false, self.role, Some(&self.q7),
+                );
             }
         }
         gemm(x, xs, m, self.k, self.n, &self.w, &self.b, y, ys, acc, tmp);
@@ -282,10 +317,17 @@ fn mr_for(_m: usize) -> usize {
     }
 }
 
-/// Rows per register block: 5 on aarch64 (20 accumulators + 5 x vectors + the weight vectors fit the 32 NEON
-/// registers; 6 rows spill and ran at half the speed on an M1), 4 elsewhere (5 gave no gain in V8 on arm64, and
-/// x86 has only 16 vector registers).
-const DEFAULT_MR: usize = if cfg!(target_arch = "aarch64") { 5 } else if cfg!(target_arch = "x86_64") { 6 } else { 4 };
+/// Rows per register block: 12 on AVX-512 (12 ZMM accumulators, 1 ZMM weight, embedded broadcast), 6 on AVX2,
+/// 5 on aarch64 (20 NEON accumulators), 4 elsewhere.
+const DEFAULT_MR: usize = if cfg!(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512"))) {
+    12
+} else if cfg!(target_arch = "aarch64") {
+    5
+} else if cfg!(target_arch = "x86_64") {
+    6
+} else {
+    4
+};
 
 /// The f32 panel slice for panel jp, depths [k0, k0 + kc) (converted into `tmp` for f16 / i8).
 #[inline]
@@ -387,6 +429,7 @@ unsafe fn rows(x: &[f32], xs: usize, i0: usize, mi: usize, k0: usize, kc: usize,
     let end = i0 + mi;
     while i + mr <= end {
         match mr {
+            12 => block::<12>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc),
             6 => block::<6>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc),
             5 => block::<5>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc),
             3 => block::<3>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc),
@@ -394,6 +437,10 @@ unsafe fn rows(x: &[f32], xs: usize, i0: usize, mi: usize, k0: usize, kc: usize,
             _ => block::<4>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc),
         }
         i += mr;
+    }
+    if end - i >= 6 {
+        block::<6>(x, xs, i, k0, kc, panel, b, y, ylen, ys, j0, nc, acc);
+        i += 6;
     }
     match end - i {
         0 => {}
@@ -545,10 +592,104 @@ fn kernel<const R: usize>(x: &[f32], xs: usize, k: usize, panel: &[f32], bias: &
     }
 }
 
-/// x86-64 built with AVX2 and FMA (e.g. RUSTFLAGS="-C target-cpu=native"): 16 columns as two 8-lane vectors.
+/// x86-64 AVX-512F FP32 microkernel (e.g. AMD EPYC Zen 5, with `--features avx512`):
+/// 16 columns in one ZMM register with memory-embedded broadcast `{1to16}` (32 FLOPs/inst).
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+#[inline(always)]
+unsafe fn kernel_avx512_r12(x: *const f32, xs: usize, k: usize, panel: *const f32, bias: *const f32,
+                            out: *mut [f32; NR]) {
+    if k == 0 {
+        for r in 0..12 {
+            std::ptr::copy_nonoverlapping(bias, out.add(r) as *mut f32, NR);
+        }
+        return;
+    }
+    // Copy bias into out[0] so we only need `op` (10 GP regs total, safe on all x86_64 ABIs)
+    std::ptr::copy_nonoverlapping(bias, out as *mut f32, NR);
+    let x0 = x;
+    let x1 = x.add(xs);
+    let x2 = x.add(2 * xs);
+    let x3 = x.add(3 * xs);
+    let x4 = x.add(4 * xs);
+    let x5 = x.add(5 * xs);
+    let xs6_bytes = 6 * xs * 4;
+    let wp = panel;
+    let cnt = k;
+    core::arch::asm!(
+        "vmovups zmm0, [{op}]",
+        "vmovaps zmm1, zmm0",
+        "vmovaps zmm2, zmm0",
+        "vmovaps zmm3, zmm0",
+        "vmovaps zmm4, zmm0",
+        "vmovaps zmm5, zmm0",
+        "vmovaps zmm6, zmm0",
+        "vmovaps zmm7, zmm0",
+        "vmovaps zmm8, zmm0",
+        "vmovaps zmm9, zmm0",
+        "vmovaps zmm10, zmm0",
+        "vmovaps zmm11, zmm0",
+        "2:",
+        "vmovups zmm16, [{wp}]",
+        "vfmadd231ps zmm0, zmm16, dword ptr [{x0}]{{1to16}}",
+        "vfmadd231ps zmm1, zmm16, dword ptr [{x1}]{{1to16}}",
+        "vfmadd231ps zmm2, zmm16, dword ptr [{x2}]{{1to16}}",
+        "vfmadd231ps zmm3, zmm16, dword ptr [{x3}]{{1to16}}",
+        "vfmadd231ps zmm4, zmm16, dword ptr [{x4}]{{1to16}}",
+        "vfmadd231ps zmm5, zmm16, dword ptr [{x5}]{{1to16}}",
+        "vfmadd231ps zmm6, zmm16, dword ptr [{x0} + {xs6}]{{1to16}}",
+        "vfmadd231ps zmm7, zmm16, dword ptr [{x1} + {xs6}]{{1to16}}",
+        "vfmadd231ps zmm8, zmm16, dword ptr [{x2} + {xs6}]{{1to16}}",
+        "vfmadd231ps zmm9, zmm16, dword ptr [{x3} + {xs6}]{{1to16}}",
+        "vfmadd231ps zmm10, zmm16, dword ptr [{x4} + {xs6}]{{1to16}}",
+        "vfmadd231ps zmm11, zmm16, dword ptr [{x5} + {xs6}]{{1to16}}",
+        "add {x0}, 4",
+        "add {x1}, 4",
+        "add {x2}, 4",
+        "add {x3}, 4",
+        "add {x4}, 4",
+        "add {x5}, 4",
+        "add {wp}, 64",
+        "dec {cnt}",
+        "jnz 2b",
+        "vmovups [{op}], zmm0",
+        "vmovups [{op} + 64], zmm1",
+        "vmovups [{op} + 128], zmm2",
+        "vmovups [{op} + 192], zmm3",
+        "vmovups [{op} + 256], zmm4",
+        "vmovups [{op} + 320], zmm5",
+        "vmovups [{op} + 384], zmm6",
+        "vmovups [{op} + 448], zmm7",
+        "vmovups [{op} + 512], zmm8",
+        "vmovups [{op} + 576], zmm9",
+        "vmovups [{op} + 640], zmm10",
+        "vmovups [{op} + 704], zmm11",
+        x0 = inout(reg) x0 => _,
+        x1 = inout(reg) x1 => _,
+        x2 = inout(reg) x2 => _,
+        x3 = inout(reg) x3 => _,
+        x4 = inout(reg) x4 => _,
+        x5 = inout(reg) x5 => _,
+        xs6 = in(reg) xs6_bytes,
+        wp = inout(reg) wp => _,
+        cnt = inout(reg) cnt => _,
+        op = in(reg) out,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm16") _,
+        options(nostack),
+    );
+}
+
+/// x86-64 built with AVX2 and FMA (and runtime-checked AVX-512F dispatch for R == 12 when `--features avx512`).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 #[inline(always)]
 fn kernel<const R: usize>(x: &[f32], xs: usize, k: usize, panel: &[f32], bias: &[f32], out: &mut [[f32; NR]; R]) {
+    #[cfg(any(target_feature = "avx512f", feature = "avx512"))]
+    if R == 12 && std::arch::is_x86_feature_detected!("avx512f") {
+        unsafe { kernel_avx512_r12(x.as_ptr(), xs, k, panel.as_ptr(), bias.as_ptr(), out.as_mut_ptr()) };
+        return;
+    }
     use std::arch::x86_64::*;
     // SAFETY: bounds were checked in `block`; the target features are enabled at compile time.
     unsafe {
@@ -611,19 +752,758 @@ pub fn exp_f32(x: f32) -> f32 {
     y * f32::from_bits(((fx as i32 + 127) as u32) << 23)
 }
 
-/// exp over a slice (vectorised where SIMD is available).
+/// exp over a slice (vectorised: AVX-512 16-wide / AVX2 8-wide on x86_64, 4x-unrolled NEON 16-wide on aarch64, SIMD128 on wasm32).
 pub fn exp_slice(x: &mut [f32]) {
-    let mut ch = x.chunks_exact_mut(4);
-    for c in &mut ch {
-        let c: &mut [f32; 4] = c.try_into().unwrap();
-        simd::exp4(c);
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_elem::exp_slice_neon(x) };
+        return;
     }
-    for v in ch.into_remainder() {
-        *v = exp_f32(*v);
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+    if x.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        let n16 = x.len() / 16;
+        unsafe { avx512_elem::exp_slice_avx512(x.as_mut_ptr(), n16) };
+        for v in &mut x[n16 * 16..] {
+            *v = exp_f32(*v);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    {
+        let mut ch = x.chunks_exact_mut(8);
+        for c in &mut ch {
+            let c: &mut [f32; 8] = c.try_into().unwrap();
+            simd::exp8(c);
+        }
+        for v in ch.into_remainder() {
+            *v = exp_f32(*v);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut ch = x.chunks_exact_mut(4);
+        for c in &mut ch {
+            let c: &mut [f32; 4] = c.try_into().unwrap();
+            simd::exp4(c);
+        }
+        for v in ch.into_remainder() {
+            *v = exp_f32(*v);
+        }
     }
 }
 
-/// The same arithmetic as exp_f32, four lanes at a time.
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+pub(crate) mod avx512_elem {
+    #[repr(C, align(64))]
+    pub(crate) struct ElemConsts {
+        pub lo: f32,       // 0
+        pub hi: f32,       // 4
+        pub log2e: f32,    // 8
+        pub half: f32,     // 12
+        pub c1: f32,       // 16
+        pub c2: f32,       // 20
+        pub p0: f32,       // 24
+        pub p1: f32,       // 28
+        pub p2: f32,       // 32
+        pub p3: f32,       // 36
+        pub p4: f32,       // 40
+        pub p5: f32,       // 44
+        pub one: f32,      // 48
+        pub two: f32,      // 52
+        pub bias127: i32,  // 56
+        pub scale127: f32, // 60
+    }
+
+    pub(crate) static CONSTS: ElemConsts = ElemConsts {
+        lo: -87.3,
+        hi: 88.3,
+        log2e: std::f32::consts::LOG2_E,
+        half: 0.5,
+        c1: 0.693_359_4,
+        c2: -2.121_944_4e-4,
+        p0: 1.987_569_1e-4,
+        p1: 1.398_199_9e-3,
+        p2: 8.333_452e-3,
+        p3: 4.166_579_6e-2,
+        p4: 1.666_666_5e-1,
+        p5: 5.000_000_1e-1,
+        one: 1.0,
+        two: 2.0,
+        bias127: 127,
+        scale127: 127.0,
+    };
+
+    #[inline(always)]
+    pub unsafe fn exp_slice_avx512(x: *mut f32, n16: usize) {
+        if n16 == 0 {
+            return;
+        }
+        let cp = &CONSTS as *const ElemConsts;
+        core::arch::asm!(
+            "vbroadcastss zmm17, dword ptr [{c}]",
+            "vbroadcastss zmm18, dword ptr [{c} + 4]",
+            "vbroadcastss zmm19, dword ptr [{c} + 8]",
+            "vbroadcastss zmm20, dword ptr [{c} + 12]",
+            "vbroadcastss zmm21, dword ptr [{c} + 16]",
+            "vbroadcastss zmm22, dword ptr [{c} + 20]",
+            "vbroadcastss zmm23, dword ptr [{c} + 24]",
+            "vbroadcastss zmm24, dword ptr [{c} + 28]",
+            "vbroadcastss zmm25, dword ptr [{c} + 32]",
+            "vbroadcastss zmm26, dword ptr [{c} + 36]",
+            "vbroadcastss zmm27, dword ptr [{c} + 40]",
+            "vbroadcastss zmm28, dword ptr [{c} + 44]",
+            "vbroadcastss zmm29, dword ptr [{c} + 48]",
+            "vpbroadcastd zmm31, dword ptr [{c} + 56]",
+            "2:",
+            "vmovups zmm1, [{xp}]",
+            "vmaxps zmm1, zmm1, zmm17",
+            "vminps zmm1, zmm1, zmm18",
+            "vmovaps zmm2, zmm20",
+            "vfmadd231ps zmm2, zmm1, zmm19",
+            "vrndscaleps zmm2, zmm2, 9",
+            "vmovaps zmm3, zmm1",
+            "vfnmadd231ps zmm3, zmm2, zmm21",
+            "vfnmadd231ps zmm3, zmm2, zmm22",
+            "vmovaps zmm4, zmm23",
+            "vfmadd213ps zmm4, zmm3, zmm24",
+            "vfmadd213ps zmm4, zmm3, zmm25",
+            "vfmadd213ps zmm4, zmm3, zmm26",
+            "vfmadd213ps zmm4, zmm3, zmm27",
+            "vfmadd213ps zmm4, zmm3, zmm28",
+            "vmulps zmm4, zmm4, zmm3",
+            "vfmadd213ps zmm4, zmm3, zmm3",
+            "vaddps zmm4, zmm4, zmm29",
+            "vcvttps2dq zmm5, zmm2",
+            "vpaddd zmm5, zmm5, zmm31",
+            "vpslld zmm5, zmm5, 23",
+            "vmulps zmm4, zmm4, zmm5",
+            "vmovups [{xp}], zmm4",
+            "add {xp}, 64",
+            "dec {cnt}",
+            "jnz 2b",
+            xp = inout(reg) x => _,
+            cnt = inout(reg) n16 => _,
+            c = in(reg) cp,
+            out("zmm1") _, out("zmm2") _, out("zmm3") _, out("zmm4") _, out("zmm5") _,
+            out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
+            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
+            out("zmm29") _, out("zmm31") _,
+            options(nostack),
+        );
+    }
+
+    #[inline(always)]
+    pub unsafe fn silu_slice_avx512(x: *mut f32, n16: usize) {
+        if n16 == 0 {
+            return;
+        }
+        let cp = &CONSTS as *const ElemConsts;
+        core::arch::asm!(
+            "vpxord zmm16, zmm16, zmm16",
+            "vbroadcastss zmm17, dword ptr [{c}]",
+            "vbroadcastss zmm18, dword ptr [{c} + 4]",
+            "vbroadcastss zmm19, dword ptr [{c} + 8]",
+            "vbroadcastss zmm20, dword ptr [{c} + 12]",
+            "vbroadcastss zmm21, dword ptr [{c} + 16]",
+            "vbroadcastss zmm22, dword ptr [{c} + 20]",
+            "vbroadcastss zmm23, dword ptr [{c} + 24]",
+            "vbroadcastss zmm24, dword ptr [{c} + 28]",
+            "vbroadcastss zmm25, dword ptr [{c} + 32]",
+            "vbroadcastss zmm26, dword ptr [{c} + 36]",
+            "vbroadcastss zmm27, dword ptr [{c} + 40]",
+            "vbroadcastss zmm28, dword ptr [{c} + 44]",
+            "vbroadcastss zmm29, dword ptr [{c} + 48]",
+            "vbroadcastss zmm30, dword ptr [{c} + 52]",
+            "vpbroadcastd zmm31, dword ptr [{c} + 56]",
+            "2:",
+            "vmovups zmm0, [{xp}]",
+            "vsubps zmm1, zmm16, zmm0",
+            "vmaxps zmm1, zmm1, zmm17",
+            "vminps zmm1, zmm1, zmm18",
+            "vmovaps zmm2, zmm20",
+            "vfmadd231ps zmm2, zmm1, zmm19",
+            "vrndscaleps zmm2, zmm2, 9",
+            "vmovaps zmm3, zmm1",
+            "vfnmadd231ps zmm3, zmm2, zmm21",
+            "vfnmadd231ps zmm3, zmm2, zmm22",
+            "vmovaps zmm4, zmm23",
+            "vfmadd213ps zmm4, zmm3, zmm24",
+            "vfmadd213ps zmm4, zmm3, zmm25",
+            "vfmadd213ps zmm4, zmm3, zmm26",
+            "vfmadd213ps zmm4, zmm3, zmm27",
+            "vfmadd213ps zmm4, zmm3, zmm28",
+            "vmulps zmm4, zmm4, zmm3",
+            "vfmadd213ps zmm4, zmm3, zmm3",
+            "vaddps zmm4, zmm4, zmm29",
+            "vcvttps2dq zmm5, zmm2",
+            "vpaddd zmm5, zmm5, zmm31",
+            "vpslld zmm5, zmm5, 23",
+            "vmulps zmm4, zmm4, zmm5",
+            "vaddps zmm4, zmm4, zmm29",
+            "vrcp14ps zmm5, zmm4",
+            "vmovaps zmm6, zmm30",
+            "vfnmadd231ps zmm6, zmm4, zmm5",
+            "vmulps zmm5, zmm5, zmm6",
+            "vmulps zmm0, zmm0, zmm5",
+            "vmovups [{xp}], zmm0",
+            "add {xp}, 64",
+            "dec {cnt}",
+            "jnz 2b",
+            xp = inout(reg) x => _,
+            cnt = inout(reg) n16 => _,
+            c = in(reg) cp,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
+            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
+            out("zmm29") _, out("zmm30") _, out("zmm31") _,
+            options(nostack),
+        );
+    }
+
+    #[inline(always)]
+    pub unsafe fn silu_gate_row_avx512(a: *const f32, g: *const f32, o: *mut f32, n16: usize) {
+        if n16 == 0 {
+            return;
+        }
+        let cp = &CONSTS as *const ElemConsts;
+        core::arch::asm!(
+            "vpxord zmm16, zmm16, zmm16",
+            "vbroadcastss zmm17, dword ptr [{c}]",
+            "vbroadcastss zmm18, dword ptr [{c} + 4]",
+            "vbroadcastss zmm19, dword ptr [{c} + 8]",
+            "vbroadcastss zmm20, dword ptr [{c} + 12]",
+            "vbroadcastss zmm21, dword ptr [{c} + 16]",
+            "vbroadcastss zmm22, dword ptr [{c} + 20]",
+            "vbroadcastss zmm23, dword ptr [{c} + 24]",
+            "vbroadcastss zmm24, dword ptr [{c} + 28]",
+            "vbroadcastss zmm25, dword ptr [{c} + 32]",
+            "vbroadcastss zmm26, dword ptr [{c} + 36]",
+            "vbroadcastss zmm27, dword ptr [{c} + 40]",
+            "vbroadcastss zmm28, dword ptr [{c} + 44]",
+            "vbroadcastss zmm29, dword ptr [{c} + 48]",
+            "vbroadcastss zmm30, dword ptr [{c} + 52]",
+            "vpbroadcastd zmm31, dword ptr [{c} + 56]",
+            "2:",
+            "vmovups zmm0, [{gp}]",
+            "vsubps zmm1, zmm16, zmm0",
+            "vmaxps zmm1, zmm1, zmm17",
+            "vminps zmm1, zmm1, zmm18",
+            "vmovaps zmm2, zmm20",
+            "vfmadd231ps zmm2, zmm1, zmm19",
+            "vrndscaleps zmm2, zmm2, 9",
+            "vmovaps zmm3, zmm1",
+            "vfnmadd231ps zmm3, zmm2, zmm21",
+            "vfnmadd231ps zmm3, zmm2, zmm22",
+            "vmovaps zmm4, zmm23",
+            "vfmadd213ps zmm4, zmm3, zmm24",
+            "vfmadd213ps zmm4, zmm3, zmm25",
+            "vfmadd213ps zmm4, zmm3, zmm26",
+            "vfmadd213ps zmm4, zmm3, zmm27",
+            "vfmadd213ps zmm4, zmm3, zmm28",
+            "vmulps zmm4, zmm4, zmm3",
+            "vfmadd213ps zmm4, zmm3, zmm3",
+            "vaddps zmm4, zmm4, zmm29",
+            "vcvttps2dq zmm5, zmm2",
+            "vpaddd zmm5, zmm5, zmm31",
+            "vpslld zmm5, zmm5, 23",
+            "vmulps zmm4, zmm4, zmm5",
+            "vaddps zmm4, zmm4, zmm29",
+            "vrcp14ps zmm5, zmm4",
+            "vmovaps zmm6, zmm30",
+            "vfnmadd231ps zmm6, zmm4, zmm5",
+            "vmulps zmm5, zmm5, zmm6",
+            "vmulps zmm0, zmm0, zmm5",
+            "vmulps zmm0, zmm0, [{ap}]",
+            "vmovups [{op}], zmm0",
+            "add {ap}, 64",
+            "add {gp}, 64",
+            "add {op}, 64",
+            "dec {cnt}",
+            "jnz 2b",
+            ap = inout(reg) a => _,
+            gp = inout(reg) g => _,
+            op = inout(reg) o => _,
+            cnt = inout(reg) n16 => _,
+            c = in(reg) cp,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
+            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
+            out("zmm29") _, out("zmm30") _, out("zmm31") _,
+            options(nostack),
+        );
+    }
+
+    /// Fused AVX-512F RMSNorm + RoPE for a single head of width 64 (`a[0..32], b[0..32]` in 4 ZMMs, 1 load + 1 store).
+    #[inline(always)]
+    pub unsafe fn rms_norm_rope_64_avx512(x: *mut f32, w: *const f32, cos: *const f32, sin: *const f32, eps: f32) {
+        #[repr(C)]
+        struct RmsC {
+            inv64: f32, // 0
+            eps: f32,   // 4
+            one: f32,   // 8
+        }
+        let rc = RmsC { inv64: 1.0 / 64.0, eps, one: 1.0 };
+        core::arch::asm!(
+            "vmovups zmm0, [{xp}]",
+            "vmovups zmm1, [{xp} + 64]",
+            "vmovups zmm2, [{xp} + 128]",
+            "vmovups zmm3, [{xp} + 192]",
+            "vmulps zmm4, zmm0, zmm0",
+            "vfmadd231ps zmm4, zmm1, zmm1",
+            "vfmadd231ps zmm4, zmm2, zmm2",
+            "vfmadd231ps zmm4, zmm3, zmm3",
+            "vextractf64x4 ymm5, zmm4, 1",
+            "vaddps ymm4, ymm4, ymm5",
+            "vextractf128 xmm5, ymm4, 1",
+            "vaddps xmm4, xmm4, xmm5",
+            "vshufps xmm5, xmm4, xmm4, 0x4E",
+            "vaddps xmm4, xmm4, xmm5",
+            "vshufps xmm5, xmm4, xmm4, 0xB1",
+            "vaddps xmm4, xmm4, xmm5",
+            "vmulss xmm4, xmm4, dword ptr [{rc}]",
+            "vaddss xmm4, xmm4, dword ptr [{rc} + 4]",
+            "vsqrtss xmm4, xmm4, xmm4",
+            "vmovss xmm5, dword ptr [{rc} + 8]",
+            "vdivss xmm4, xmm5, xmm4",
+            "vbroadcastss zmm4, xmm4",
+            "vmulps zmm0, zmm0, zmm4", "vmulps zmm0, zmm0, [{wp}]",
+            "vmulps zmm1, zmm1, zmm4", "vmulps zmm1, zmm1, [{wp} + 64]",
+            "vmulps zmm2, zmm2, zmm4", "vmulps zmm2, zmm2, [{wp} + 128]",
+            "vmulps zmm3, zmm3, zmm4", "vmulps zmm3, zmm3, [{wp} + 192]",
+            "vmovups zmm5, [{cp}]",
+            "vmovups zmm6, [{sp}]",
+            "vmulps zmm7, zmm0, zmm5", "vfnmadd231ps zmm7, zmm2, zmm6",
+            "vmulps zmm8, zmm0, zmm6", "vfmadd231ps zmm8, zmm2, zmm5",
+            "vmovups [{xp}], zmm7",
+            "vmovups [{xp} + 128], zmm8",
+            "vmovups zmm5, [{cp} + 64]",
+            "vmovups zmm6, [{sp} + 64]",
+            "vmulps zmm7, zmm1, zmm5", "vfnmadd231ps zmm7, zmm3, zmm6",
+            "vmulps zmm8, zmm1, zmm6", "vfmadd231ps zmm8, zmm3, zmm5",
+            "vmovups [{xp} + 64], zmm7",
+            "vmovups [{xp} + 192], zmm8",
+            xp = in(reg) x,
+            wp = in(reg) w,
+            cp = in(reg) cos,
+            sp = in(reg) sin,
+            rc = in(reg) &rc,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _, out("zmm8") _,
+            options(nostack),
+        );
+    }
+
+    /// Single-pass AVX-512 softmax-to-u8: computes `mx = max(s[0..g])`, then streams 16 floats at a time:
+    /// `ev = exp16(s - mx)`, accumulates `sum += ev`, and packs `round(ev * 127.0) -> u8` directly via `vpmovusdb`.
+    /// Never writes `exp` back to RAM! Returns `sum`.
+    #[inline(always)]
+    pub unsafe fn softmax_row_to_u8_avx512(s: *const f32, g: usize, p_u8: *mut u8) -> f32 {
+        let n16 = g / 16;
+        let mut mx = f32::NEG_INFINITY;
+        if n16 > 0 {
+            let mut m_arr = [f32::NEG_INFINITY; 16];
+            core::arch::asm!(
+                "vmovups zmm0, [{mo}]",
+                "2:",
+                "vmaxps zmm0, zmm0, [{sp}]",
+                "add {sp}, 64",
+                "dec {cnt}",
+                "jnz 2b",
+                "vmovups [{mo}], zmm0",
+                sp = inout(reg) s => _,
+                cnt = inout(reg) n16 => _,
+                mo = in(reg) m_arr.as_mut_ptr(),
+                out("zmm0") _,
+                options(nostack),
+            );
+            for &v in &m_arr {
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        for j in n16 * 16..g {
+            let v = *s.add(j);
+            if v > mx {
+                mx = v;
+            }
+        }
+        let mut sum = 0f32;
+        if n16 > 0 {
+            let cp = &CONSTS as *const ElemConsts;
+            let mut sum_arr = [0f32; 16];
+            core::arch::asm!(
+                "vpxord zmm0, zmm0, zmm0",
+                "vbroadcastss zmm16, dword ptr [{mxp}]",
+                "vbroadcastss zmm17, dword ptr [{c}]",
+                "vbroadcastss zmm18, dword ptr [{c} + 4]",
+                "vbroadcastss zmm19, dword ptr [{c} + 8]",
+                "vbroadcastss zmm20, dword ptr [{c} + 12]",
+                "vbroadcastss zmm21, dword ptr [{c} + 16]",
+                "vbroadcastss zmm22, dword ptr [{c} + 20]",
+                "vbroadcastss zmm23, dword ptr [{c} + 24]",
+                "vbroadcastss zmm24, dword ptr [{c} + 28]",
+                "vbroadcastss zmm25, dword ptr [{c} + 32]",
+                "vbroadcastss zmm26, dword ptr [{c} + 36]",
+                "vbroadcastss zmm27, dword ptr [{c} + 40]",
+                "vbroadcastss zmm28, dword ptr [{c} + 44]",
+                "vbroadcastss zmm29, dword ptr [{c} + 48]",
+                "vbroadcastss zmm30, dword ptr [{c} + 60]",
+                "vpbroadcastd zmm31, dword ptr [{c} + 56]",
+                "2:",
+                "vmovups zmm1, [{sp}]",
+                "vsubps zmm1, zmm1, zmm16",
+                "vmaxps zmm1, zmm1, zmm17",
+                "vminps zmm1, zmm1, zmm18",
+                "vmovaps zmm2, zmm20",
+                "vfmadd231ps zmm2, zmm1, zmm19",
+                "vrndscaleps zmm2, zmm2, 9",
+                "vmovaps zmm3, zmm1",
+                "vfnmadd231ps zmm3, zmm2, zmm21",
+                "vfnmadd231ps zmm3, zmm2, zmm22",
+                "vmovaps zmm4, zmm23",
+                "vfmadd213ps zmm4, zmm3, zmm24",
+                "vfmadd213ps zmm4, zmm3, zmm25",
+                "vfmadd213ps zmm4, zmm3, zmm26",
+                "vfmadd213ps zmm4, zmm3, zmm27",
+                "vfmadd213ps zmm4, zmm3, zmm28",
+                "vmulps zmm4, zmm4, zmm3",
+                "vfmadd213ps zmm4, zmm3, zmm3",
+                "vaddps zmm4, zmm4, zmm29",
+                "vcvttps2dq zmm5, zmm2",
+                "vpaddd zmm5, zmm5, zmm31",
+                "vpslld zmm5, zmm5, 23",
+                "vmulps zmm4, zmm4, zmm5",
+                "vaddps zmm0, zmm0, zmm4",
+                "vmulps zmm4, zmm4, zmm30",
+                "vcvtps2dq zmm4, zmm4",
+                "vpmovusdb [{dp}], zmm4",
+                "add {sp}, 64",
+                "add {dp}, 16",
+                "dec {cnt}",
+                "jnz 2b",
+                "vmovups [{so}], zmm0",
+                sp = inout(reg) s => _,
+                dp = inout(reg) p_u8 => _,
+                cnt = inout(reg) n16 => _,
+                c = in(reg) cp,
+                mxp = in(reg) &mx,
+                so = in(reg) sum_arr.as_mut_ptr(),
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _, out("zmm4") _, out("zmm5") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+                out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
+                out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
+                out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                options(nostack),
+            );
+            sum = super::sum16(&sum_arr);
+        }
+        for j in n16 * 16..g {
+            let e = super::exp_f32(*s.add(j) - mx);
+            sum += e;
+            *p_u8.add(j) = (e * 127.0 + 0.5) as u8;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon_elem {
+    use std::arch::aarch64::*;
+    const C1: f32 = 0.693_359_4;
+    const C2: f32 = -2.121_944_4e-4;
+    const P: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1];
+
+    /// 4x-unrolled NEON exp (16 floats in parallel across all 4 Firestorm/Avalanche FMA pipes!).
+    #[inline(always)]
+    unsafe fn exp_x4(mut x0: float32x4_t, mut x1: float32x4_t, mut x2: float32x4_t, mut x3: float32x4_t)
+                     -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+        let lo = vdupq_n_f32(-87.3);
+        let hi = vdupq_n_f32(88.3);
+        let half = vdupq_n_f32(0.5);
+        let one = vdupq_n_f32(1.0);
+        let b127 = vdupq_n_s32(127);
+
+        x0 = vminq_f32(vmaxq_f32(x0, lo), hi);
+        x1 = vminq_f32(vmaxq_f32(x1, lo), hi);
+        x2 = vminq_f32(vmaxq_f32(x2, lo), hi);
+        x3 = vminq_f32(vmaxq_f32(x3, lo), hi);
+
+        let fx0 = vrndmq_f32(vfmaq_n_f32(half, x0, std::f32::consts::LOG2_E));
+        let fx1 = vrndmq_f32(vfmaq_n_f32(half, x1, std::f32::consts::LOG2_E));
+        let fx2 = vrndmq_f32(vfmaq_n_f32(half, x2, std::f32::consts::LOG2_E));
+        let fx3 = vrndmq_f32(vfmaq_n_f32(half, x3, std::f32::consts::LOG2_E));
+
+        let r0 = vfmsq_n_f32(vfmsq_n_f32(x0, fx0, C1), fx0, C2);
+        let r1 = vfmsq_n_f32(vfmsq_n_f32(x1, fx1, C1), fx1, C2);
+        let r2 = vfmsq_n_f32(vfmsq_n_f32(x2, fx2, C1), fx2, C2);
+        let r3 = vfmsq_n_f32(vfmsq_n_f32(x3, fx3, C1), fx3, C2);
+
+        let mut y0 = vdupq_n_f32(P[0]);
+        let mut y1 = y0;
+        let mut y2 = y0;
+        let mut y3 = y0;
+        for &c in &P[1..] {
+            let vc = vdupq_n_f32(c);
+            y0 = vfmaq_f32(vc, y0, r0);
+            y1 = vfmaq_f32(vc, y1, r1);
+            y2 = vfmaq_f32(vc, y2, r2);
+            y3 = vfmaq_f32(vc, y3, r3);
+        }
+        y0 = vaddq_f32(vfmaq_f32(r0, vmulq_f32(y0, r0), r0), one);
+        y1 = vaddq_f32(vfmaq_f32(r1, vmulq_f32(y1, r1), r1), one);
+        y2 = vaddq_f32(vfmaq_f32(r2, vmulq_f32(y2, r2), r2), one);
+        y3 = vaddq_f32(vfmaq_f32(r3, vmulq_f32(y3, r3), r3), one);
+
+        let e0 = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx0), b127));
+        let e1 = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx1), b127));
+        let e2 = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx2), b127));
+        let e3 = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx3), b127));
+
+        (
+            vmulq_f32(y0, vreinterpretq_f32_s32(e0)),
+            vmulq_f32(y1, vreinterpretq_f32_s32(e1)),
+            vmulq_f32(y2, vreinterpretq_f32_s32(e2)),
+            vmulq_f32(y3, vreinterpretq_f32_s32(e3)),
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn rcp_f32(d: float32x4_t) -> float32x4_t {
+        let mut r = vrecpeq_f32(d);
+        r = vmulq_f32(r, vrecpsq_f32(d, r));
+        vmulq_f32(r, vrecpsq_f32(d, r))
+    }
+
+    #[inline(always)]
+    pub unsafe fn exp_slice_neon(x: &mut [f32]) {
+        let len = x.len();
+        let p = x.as_mut_ptr();
+        let mut i = 0;
+        while i + 16 <= len {
+            let (e0, e1, e2, e3) = exp_x4(vld1q_f32(p.add(i)), vld1q_f32(p.add(i + 4)),
+                                          vld1q_f32(p.add(i + 8)), vld1q_f32(p.add(i + 12)));
+            vst1q_f32(p.add(i), e0);
+            vst1q_f32(p.add(i + 4), e1);
+            vst1q_f32(p.add(i + 8), e2);
+            vst1q_f32(p.add(i + 12), e3);
+            i += 16;
+        }
+        while i + 4 <= len {
+            let c: &mut [f32; 4] = (&mut x[i..i + 4]).try_into().unwrap();
+            super::simd::exp4(c);
+            i += 4;
+        }
+        while i < len {
+            x[i] = super::exp_f32(x[i]);
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn silu_slice_neon(x: &mut [f32]) {
+        let len = x.len();
+        let p = x.as_mut_ptr();
+        let one = vdupq_n_f32(1.0);
+        let mut i = 0;
+        while i + 16 <= len {
+            let v0 = vld1q_f32(p.add(i));
+            let v1 = vld1q_f32(p.add(i + 4));
+            let v2 = vld1q_f32(p.add(i + 8));
+            let v3 = vld1q_f32(p.add(i + 12));
+            let (e0, e1, e2, e3) = exp_x4(vnegq_f32(v0), vnegq_f32(v1), vnegq_f32(v2), vnegq_f32(v3));
+            vst1q_f32(p.add(i), vmulq_f32(v0, rcp_f32(vaddq_f32(one, e0))));
+            vst1q_f32(p.add(i + 4), vmulq_f32(v1, rcp_f32(vaddq_f32(one, e1))));
+            vst1q_f32(p.add(i + 8), vmulq_f32(v2, rcp_f32(vaddq_f32(one, e2))));
+            vst1q_f32(p.add(i + 12), vmulq_f32(v3, rcp_f32(vaddq_f32(one, e3))));
+            i += 16;
+        }
+        while i < len {
+            x[i] /= 1.0 + super::exp_f32(-x[i]);
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn silu_gate_row_neon(a: &[f32], g: &[f32], o: &mut [f32]) {
+        let len = o.len();
+        let (ap, gp, op) = (a.as_ptr(), g.as_ptr(), o.as_mut_ptr());
+        let one = vdupq_n_f32(1.0);
+        let mut i = 0;
+        while i + 16 <= len {
+            let g0 = vld1q_f32(gp.add(i));
+            let g1 = vld1q_f32(gp.add(i + 4));
+            let g2 = vld1q_f32(gp.add(i + 8));
+            let g3 = vld1q_f32(gp.add(i + 12));
+            let (e0, e1, e2, e3) = exp_x4(vnegq_f32(g0), vnegq_f32(g1), vnegq_f32(g2), vnegq_f32(g3));
+            let s0 = vmulq_f32(vmulq_f32(g0, rcp_f32(vaddq_f32(one, e0))), vld1q_f32(ap.add(i)));
+            let s1 = vmulq_f32(vmulq_f32(g1, rcp_f32(vaddq_f32(one, e1))), vld1q_f32(ap.add(i + 4)));
+            let s2 = vmulq_f32(vmulq_f32(g2, rcp_f32(vaddq_f32(one, e2))), vld1q_f32(ap.add(i + 8)));
+            let s3 = vmulq_f32(vmulq_f32(g3, rcp_f32(vaddq_f32(one, e3))), vld1q_f32(ap.add(i + 12)));
+            vst1q_f32(op.add(i), s0);
+            vst1q_f32(op.add(i + 4), s1);
+            vst1q_f32(op.add(i + 8), s2);
+            vst1q_f32(op.add(i + 12), s3);
+            i += 16;
+        }
+        while i < len {
+            o[i] = (g[i] / (1.0 + super::exp_f32(-g[i]))) * a[i];
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn softmax_row_neon(s: &mut [f32]) {
+        let len = s.len();
+        let p = s.as_mut_ptr();
+        let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let (mut m1, mut m2, mut m3) = (m0, m0, m0);
+        let mut i = 0;
+        while i + 16 <= len {
+            m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
+            m1 = vmaxq_f32(m1, vld1q_f32(p.add(i + 4)));
+            m2 = vmaxq_f32(m2, vld1q_f32(p.add(i + 8)));
+            m3 = vmaxq_f32(m3, vld1q_f32(p.add(i + 12)));
+            i += 16;
+        }
+        let mut mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        while i < len {
+            mx = mx.max(*p.add(i));
+            i += 1;
+        }
+        let vmx = vdupq_n_f32(mx);
+        let mut a0 = vdupq_n_f32(0.0);
+        let (mut a1, mut a2, mut a3) = (a0, a0, a0);
+        i = 0;
+        while i + 16 <= len {
+            let (e0, e1, e2, e3) = exp_x4(
+                vsubq_f32(vld1q_f32(p.add(i)), vmx),
+                vsubq_f32(vld1q_f32(p.add(i + 4)), vmx),
+                vsubq_f32(vld1q_f32(p.add(i + 8)), vmx),
+                vsubq_f32(vld1q_f32(p.add(i + 12)), vmx),
+            );
+            vst1q_f32(p.add(i), e0);
+            vst1q_f32(p.add(i + 4), e1);
+            vst1q_f32(p.add(i + 8), e2);
+            vst1q_f32(p.add(i + 12), e3);
+            a0 = vaddq_f32(a0, e0);
+            a1 = vaddq_f32(a1, e1);
+            a2 = vaddq_f32(a2, e2);
+            a3 = vaddq_f32(a3, e3);
+            i += 16;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        while i < len {
+            let e = super::exp_f32(*p.add(i) - mx);
+            *p.add(i) = e;
+            sum += e;
+            i += 1;
+        }
+        let inv = 1.0 / sum;
+        let vinv = vdupq_n_f32(inv);
+        i = 0;
+        while i + 16 <= len {
+            vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), vinv));
+            vst1q_f32(p.add(i + 4), vmulq_f32(vld1q_f32(p.add(i + 4)), vinv));
+            vst1q_f32(p.add(i + 8), vmulq_f32(vld1q_f32(p.add(i + 8)), vinv));
+            vst1q_f32(p.add(i + 12), vmulq_f32(vld1q_f32(p.add(i + 12)), vinv));
+            i += 16;
+        }
+        while i < len {
+            *p.add(i) *= inv;
+            i += 1;
+        }
+    }
+
+    /// Single-pass 4x-unrolled NEON softmax-to-u8: never writes `exp` back to RAM! Returns `sum`.
+    #[inline(always)]
+    pub unsafe fn softmax_row_to_u8_neon(s: *const f32, g: usize, p_u8: *mut u8) -> f32 {
+        let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let (mut m1, mut m2, mut m3) = (m0, m0, m0);
+        let mut i = 0;
+        while i + 16 <= g {
+            m0 = vmaxq_f32(m0, vld1q_f32(s.add(i)));
+            m1 = vmaxq_f32(m1, vld1q_f32(s.add(i + 4)));
+            m2 = vmaxq_f32(m2, vld1q_f32(s.add(i + 8)));
+            m3 = vmaxq_f32(m3, vld1q_f32(s.add(i + 12)));
+            i += 16;
+        }
+        let mut mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        while i < g {
+            mx = mx.max(*s.add(i));
+            i += 1;
+        }
+        let vmx = vdupq_n_f32(mx);
+        let s127 = vdupq_n_f32(127.0);
+        let mut a0 = vdupq_n_f32(0.0);
+        let (mut a1, mut a2, mut a3) = (a0, a0, a0);
+        i = 0;
+        while i + 16 <= g {
+            let (e0, e1, e2, e3) = exp_x4(
+                vsubq_f32(vld1q_f32(s.add(i)), vmx),
+                vsubq_f32(vld1q_f32(s.add(i + 4)), vmx),
+                vsubq_f32(vld1q_f32(s.add(i + 8)), vmx),
+                vsubq_f32(vld1q_f32(s.add(i + 12)), vmx),
+            );
+            a0 = vaddq_f32(a0, e0);
+            a1 = vaddq_f32(a1, e1);
+            a2 = vaddq_f32(a2, e2);
+            a3 = vaddq_f32(a3, e3);
+            let q0 = vqmovun_s32(vcvtnq_s32_f32(vmulq_f32(e0, s127)));
+            let q1 = vqmovun_s32(vcvtnq_s32_f32(vmulq_f32(e1, s127)));
+            let q2 = vqmovun_s32(vcvtnq_s32_f32(vmulq_f32(e2, s127)));
+            let q3 = vqmovun_s32(vcvtnq_s32_f32(vmulq_f32(e3, s127)));
+            let lo = vqmovn_u16(vcombine_u16(q0, q1));
+            let hi = vqmovn_u16(vcombine_u16(q2, q3));
+            vst1q_u8(p_u8.add(i), vcombine_u8(lo, hi));
+            i += 16;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        while i < g {
+            let e = super::exp_f32(*s.add(i) - mx);
+            sum += e;
+            *p_u8.add(i) = (e * 127.0 + 0.5) as u8;
+            i += 1;
+        }
+        sum
+    }
+
+    #[inline(always)]
+    pub unsafe fn rms_norm_rope_64_neon(x: *mut f32, w: *const f32, cos: *const f32, sin: *const f32, eps: f32) {
+        let mut ss0 = vdupq_n_f32(0.0);
+        let (mut ss1, mut ss2, mut ss3) = (ss0, ss0, ss0);
+        for k in 0..4 {
+            let o = k * 16;
+            let v0 = vld1q_f32(x.add(o));
+            let v1 = vld1q_f32(x.add(o + 4));
+            let v2 = vld1q_f32(x.add(o + 8));
+            let v3 = vld1q_f32(x.add(o + 12));
+            ss0 = vfmaq_f32(ss0, v0, v0);
+            ss1 = vfmaq_f32(ss1, v1, v1);
+            ss2 = vfmaq_f32(ss2, v2, v2);
+            ss3 = vfmaq_f32(ss3, v3, v3);
+        }
+        let ss = vaddvq_f32(vaddq_f32(vaddq_f32(ss0, ss1), vaddq_f32(ss2, ss3)));
+        let inv = vdupq_n_f32(1.0 / (ss * (1.0 / 64.0) + eps).sqrt());
+        for k in 0..8 {
+            let o = k * 4;
+            let a = vmulq_f32(vmulq_f32(vld1q_f32(x.add(o)), inv), vld1q_f32(w.add(o)));
+            let b = vmulq_f32(vmulq_f32(vld1q_f32(x.add(32 + o)), inv), vld1q_f32(w.add(32 + o)));
+            let c = vld1q_f32(cos.add(o));
+            let s = vld1q_f32(sin.add(o));
+            vst1q_f32(x.add(o), vfmsq_f32(vmulq_f32(a, c), b, s));
+            vst1q_f32(x.add(32 + o), vfmaq_f32(vmulq_f32(a, s), b, c));
+        }
+    }
+}
+
+/// The same arithmetic as exp_f32, vectorised per architecture.
 mod simd {
     #[allow(dead_code)]
     const C1: f32 = 0.693_359_4;
@@ -631,6 +1511,34 @@ mod simd {
     const C2: f32 = -2.121_944_4e-4;
     #[allow(dead_code)]
     const P: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1];
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    mod imp {
+        use super::*;
+        use std::arch::x86_64::*;
+        #[inline(always)]
+        pub fn exp8(v: &mut [f32; 8]) {
+            unsafe {
+                let x = _mm256_loadu_ps(v.as_ptr());
+                let x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.3)), _mm256_set1_ps(88.3));
+                let fx = _mm256_floor_ps(_mm256_fmadd_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E), _mm256_set1_ps(0.5)));
+                let r = _mm256_fnmadd_ps(fx, _mm256_set1_ps(C2), _mm256_fnmadd_ps(fx, _mm256_set1_ps(C1), x));
+                let mut y = _mm256_set1_ps(P[0]);
+                for &c in &P[1..] {
+                    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(c));
+                }
+                y = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(y, r), r, r), _mm256_set1_ps(1.0));
+                let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(127)));
+                _mm256_storeu_ps(v.as_mut_ptr(), _mm256_mul_ps(y, _mm256_castsi256_ps(e)));
+            }
+        }
+        #[inline(always)]
+        pub fn exp4(v: &mut [f32; 4]) {
+            let mut tmp = [v[0], v[1], v[2], v[3], 0.0, 0.0, 0.0, 0.0];
+            exp8(&mut tmp);
+            v.copy_from_slice(&tmp[..4]);
+        }
+    }
 
     #[cfg(target_arch = "aarch64")]
     mod imp {
@@ -679,7 +1587,8 @@ mod simd {
         }
     }
 
-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"),
+                  all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))))]
     mod imp {
         #[inline(always)]
         pub fn exp4(v: &mut [f32; 4]) {
@@ -690,6 +1599,8 @@ mod simd {
     }
 
     pub use imp::exp4;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    pub use imp::exp8;
 }
 
 #[inline(always)]
@@ -712,6 +1623,83 @@ pub fn sum16(x: &[f32]) -> f32 {
         a[i] += a[i + 4];
     }
     s + (a[0] + a[2]) + (a[1] + a[3])
+}
+
+#[inline(always)]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        let mut s0 = vdupq_n_f32(0.0);
+        let (mut s1, mut s2, mut s3) = (s0, s0, s0);
+        let mut i = 0;
+        while i + 16 <= n {
+            s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            s1 = vfmaq_f32(s1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+            s2 = vfmaq_f32(s2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+            s3 = vfmaq_f32(s3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+            i += 16;
+        }
+        while i + 4 <= n {
+            s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+        while i < n {
+            sum += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        return sum;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 16 <= n {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), s1);
+            i += 16;
+        }
+        while i + 8 <= n {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            i += 8;
+        }
+        let s = _mm256_add_ps(s0, s1);
+        let lo = _mm256_castps256_ps128(s);
+        let hi = _mm256_extractf128_ps::<1>(s);
+        let v = _mm_add_ps(lo, hi);
+        let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        let v = _mm_add_ss(v, _mm_shuffle_ps::<0x55>(v, v));
+        let mut sum = _mm_cvtss_f32(v);
+        while i < n {
+            sum += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        return sum;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut acc = [0f32; 8];
+        let mut i = 0;
+        while i + 8 <= n {
+            for k in 0..8 {
+                acc[k] += a[i + k] * b[i + k];
+            }
+            i += 8;
+        }
+        let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        while i < n {
+            sum += a[i] * b[i];
+            i += 1;
+        }
+        sum
+    }
 }
 
 #[inline(always)]
@@ -750,6 +1738,29 @@ pub fn rms_norm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+/// Fused in-place RMSNorm + RoPE (uses 4-ZMM AVX-512F or NEON kernel when `x.len() == 64`).
+#[inline]
+pub fn rms_norm_rope_inplace(x: &mut [f32], w: &[f32], cos: &[f32], sin: &[f32], eps: f32) {
+    #[cfg(target_arch = "aarch64")]
+    if x.len() == 64 {
+        unsafe { neon_elem::rms_norm_rope_64_neon(x.as_mut_ptr(), w.as_ptr(), cos.as_ptr(), sin.as_ptr(), eps) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+    if x.len() == 64 && std::arch::is_x86_feature_detected!("avx512f") {
+        unsafe { avx512_elem::rms_norm_rope_64_avx512(x.as_mut_ptr(), w.as_ptr(), cos.as_ptr(), sin.as_ptr(), eps) };
+        return;
+    }
+    rms_norm_inplace(x, w, eps);
+    let half = cos.len();
+    let (a, b) = x.split_at_mut(half);
+    for i in 0..half {
+        let (x1, x2) = (a[i], b[i]);
+        a[i] = x1 * cos[i] - x2 * sin[i];
+        b[i] = x1 * sin[i] + x2 * cos[i];
+    }
+}
+
 /// RMSNorm of every row of width d.
 pub fn rms_norm(x: &[f32], y: &mut [f32], d: usize, w: &[f32], eps: f32) {
     for (xr, yr) in x.chunks_exact(d).zip(y.chunks_exact_mut(d)) {
@@ -757,23 +1768,112 @@ pub fn rms_norm(x: &[f32], y: &mut [f32], d: usize, w: &[f32], eps: f32) {
     }
 }
 
-/// Gated MLP activation for rows of [a | g] (width 2h): out[r] = silu(g) * a, silu(g) = g / (1 + exp(-g)).
-pub fn silu_gate(ag: &[f32], h: usize, out: &mut [f32]) {
-    for (src, o) in ag.chunks_exact(2 * h).zip(out.chunks_exact_mut(h)) {
-        let (a, g) = src.split_at(h);
-        for c in 0..h {
-            o[c] = -g[c];
+/// In-place SiLU: x[i] = x[i] / (1 + exp(-x[i])), vectorised via AVX-512 16-wide / 4x-unrolled NEON 16-wide / exp8 / exp4.
+pub fn silu_slice(x: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_elem::silu_slice_neon(x) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+    if x.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        let n16 = x.len() / 16;
+        unsafe { avx512_elem::silu_slice_avx512(x.as_mut_ptr(), n16) };
+        for v in &mut x[n16 * 16..] {
+            *v /= 1.0 + exp_f32(-*v);
         }
-        exp_slice(o);
-        for c in 0..h {
-            o[c] = (g[c] / (1.0 + o[c])) * a[c];
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    {
+        let mut ch = x.chunks_exact_mut(8);
+        for c in &mut ch {
+            let mut neg = [-c[0], -c[1], -c[2], -c[3], -c[4], -c[5], -c[6], -c[7]];
+            simd::exp8(&mut neg);
+            for i in 0..8 {
+                c[i] /= 1.0 + neg[i];
+            }
+        }
+        for v in ch.into_remainder() {
+            *v /= 1.0 + exp_f32(-*v);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut ch = x.chunks_exact_mut(4);
+        for c in &mut ch {
+            let mut neg = [-c[0], -c[1], -c[2], -c[3]];
+            simd::exp4(&mut neg);
+            for i in 0..4 {
+                c[i] /= 1.0 + neg[i];
+            }
+        }
+        for v in ch.into_remainder() {
+            *v /= 1.0 + exp_f32(-*v);
         }
     }
 }
 
-/// In place softmax of one row.
+/// Gated MLP activation for rows of [a | g] (width 2h): out[r] = silu(g) * a, silu(g) = g / (1 + exp(-g)).
+pub fn silu_gate(ag: &[f32], h: usize, out: &mut [f32]) {
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+    let use_avx512 = h >= 16 && std::arch::is_x86_feature_detected!("avx512f");
+    for (src, o) in ag.chunks_exact(2 * h).zip(out.chunks_exact_mut(h)) {
+        let (a, g) = src.split_at(h);
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { neon_elem::silu_gate_row_neon(a, g, o) };
+            continue;
+        }
+        #[allow(unreachable_code)]
+        {
+        #[cfg(all(target_arch = "x86_64", any(target_feature = "avx512f", feature = "avx512")))]
+        if use_avx512 {
+            let n16 = h / 16;
+            unsafe { avx512_elem::silu_gate_row_avx512(a.as_ptr(), g.as_ptr(), o.as_mut_ptr(), n16) };
+            for i in n16 * 16..h {
+                o[i] = (g[i] / (1.0 + exp_f32(-g[i]))) * a[i];
+            }
+            continue;
+        }
+        let mut i = 0;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        while i + 8 <= h {
+            let mut neg = [-g[i], -g[i + 1], -g[i + 2], -g[i + 3], -g[i + 4], -g[i + 5], -g[i + 6], -g[i + 7]];
+            simd::exp8(&mut neg);
+            for k in 0..8 {
+                o[i + k] = (g[i + k] / (1.0 + neg[k])) * a[i + k];
+            }
+            i += 8;
+        }
+        while i + 4 <= h {
+            let mut neg = [-g[i], -g[i + 1], -g[i + 2], -g[i + 3]];
+            simd::exp4(&mut neg);
+            o[i] = (g[i] / (1.0 + neg[0])) * a[i];
+            o[i + 1] = (g[i + 1] / (1.0 + neg[1])) * a[i + 1];
+            o[i + 2] = (g[i + 2] / (1.0 + neg[2])) * a[i + 2];
+            o[i + 3] = (g[i + 3] / (1.0 + neg[3])) * a[i + 3];
+            i += 4;
+        }
+        while i < h {
+            o[i] = (g[i] / (1.0 + exp_f32(-g[i]))) * a[i];
+            i += 1;
+        }
+        }
+    }
+}
+
+/// In place softmax of one row (4x-unrolled NEON 16-wide on aarch64, AVX2 8-wide on x86_64).
 #[inline]
 pub fn softmax_row(s: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_elem::softmax_row_neon(s) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
     let mut m8 = [f32::NEG_INFINITY; 8];
     let mut ch = s.chunks_exact(8);
     for c in &mut ch {
@@ -785,13 +1885,56 @@ pub fn softmax_row(s: &mut [f32]) {
     for &v in ch.remainder().iter().chain(m8.iter()) {
         mx = mx.max(v);
     }
-    for v in s.iter_mut() {
-        *v -= mx;
-    }
-    exp_slice(s);
-    let inv = 1.0 / sum16(s);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let sum = {
+        let mut acc = [0f32; 8];
+        let mut ch8 = s.chunks_exact_mut(8);
+        for c in &mut ch8 {
+            let c8: &mut [f32; 8] = c.try_into().unwrap();
+            for i in 0..8 {
+                c8[i] -= mx;
+            }
+            simd::exp8(c8);
+            for i in 0..8 {
+                acc[i] += c8[i];
+            }
+        }
+        let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        for v in ch8.into_remainder() {
+            let e = exp_f32(*v - mx);
+            *v = e;
+            sum += e;
+        }
+        sum
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    let sum = {
+        let mut acc = [0f32; 4];
+        let mut ch4 = s.chunks_exact_mut(4);
+        for c in &mut ch4 {
+            let c4: &mut [f32; 4] = c.try_into().unwrap();
+            c4[0] -= mx;
+            c4[1] -= mx;
+            c4[2] -= mx;
+            c4[3] -= mx;
+            simd::exp4(c4);
+            acc[0] += c4[0];
+            acc[1] += c4[1];
+            acc[2] += c4[2];
+            acc[3] += c4[3];
+        }
+        let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        for v in ch4.into_remainder() {
+            let e = exp_f32(*v - mx);
+            *v = e;
+            sum += e;
+        }
+        sum
+    };
+    let inv = 1.0 / sum;
     for v in s.iter_mut() {
         *v *= inv;
+    }
     }
 }
 
@@ -868,19 +2011,233 @@ pub fn attention(qkv: &[f32], n: usize, d: usize, heads: usize, out: &mut [f32],
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn attention_head(qkv: &[f32], n: usize, d: usize, dh: usize, h: usize, out: *mut f32, olen: usize,
                              kp: &mut [f32], vp: &mut [f32], s: &mut [f32]) {
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    {
+        let w3 = 3 * d;
+        let (qo, ko, vo) = (h * dh, d + h * dh, 2 * d + h * dh);
+        let _ = (kp, vp);
+        assert!(qkv.len() >= n * w3 && olen >= n * d && s.len() >= n.min(QB) * n);
+        let mut i0 = 0;
+        while i0 < n {
+            let qb = QB.min(n - i0);
+            accel::cblas_sgemm(101, 111, 112, qb as i32, n as i32, dh as i32, 1.0, qkv[i0 * w3 + qo..].as_ptr(),
+                               w3 as i32, qkv[ko..].as_ptr(), w3 as i32, 0.0, s.as_mut_ptr(), n as i32);
+            for row in s[..qb * n].chunks_exact_mut(n) {
+                softmax_row(row);
+            }
+            accel::cblas_sgemm(101, 111, 111, qb as i32, dh as i32, n as i32, 1.0, s.as_ptr(), n as i32,
+                               qkv[vo..].as_ptr(), w3 as i32, 0.0, out.add(i0 * d + qo), d as i32);
+            i0 += qb;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let w3 = 3 * d;
+        let (qo, ko, vo) = (h * dh, d + h * dh, 2 * d + h * dh);
+        pack_bt(&qkv[ko..], w3, dh, n, kp);
+        pack_b(&qkv[vo..], w3, n, dh, 1.0, vp);
+        let mut i0 = 0;
+        while i0 < n {
+            let qb = QB.min(n - i0);
+            gemm_panels(&qkv[i0 * w3 + qo..], w3, qb, dh, n, kp, &mut s[..qb * n], n);
+            for row in s[..qb * n].chunks_exact_mut(n) {
+                softmax_row(row);
+            }
+            gemm_panels_ptr(&s[..qb * n], n, qb, n, dh, vp, out.add(i0 * d + qo), olen - (i0 * d + qo), d);
+            i0 += qb;
+        }
+    }
+}
+
+/// One query block [i0, i0 + qb) of one head of `attention`, using Accelerate AMX on macOS or prepacked K/V panels.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn attention_head_qblock(qkv: &[f32], n: usize, d: usize, dh: usize, h: usize, i0: usize, qb: usize,
+                                    kp: &[f32], vp: &[f32], s: &mut [f32], out: *mut f32, olen: usize) {
     let w3 = 3 * d;
     let (qo, ko, vo) = (h * dh, d + h * dh, 2 * d + h * dh);
-    pack_bt(&qkv[ko..], w3, dh, n, kp);
-    pack_b(&qkv[vo..], w3, n, dh, 1.0, vp);
-    let mut i0 = 0;
-    while i0 < n {
-        let qb = QB.min(n - i0);
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    {
+        let _ = (kp, vp);
+        assert!(qkv.len() >= n * w3 && olen >= (i0 + qb) * d && s.len() >= qb * n);
+        accel::cblas_sgemm(101, 111, 112, qb as i32, n as i32, dh as i32, 1.0, qkv[i0 * w3 + qo..].as_ptr(),
+                           w3 as i32, qkv[ko..].as_ptr(), w3 as i32, 0.0, s.as_mut_ptr(), n as i32);
+        for row in s[..qb * n].chunks_exact_mut(n) {
+            softmax_row(row);
+        }
+        accel::cblas_sgemm(101, 111, 111, qb as i32, dh as i32, n as i32, 1.0, s.as_ptr(), n as i32,
+                           qkv[vo..].as_ptr(), w3 as i32, 0.0, out.add(i0 * d + qo), d as i32);
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (ko, vo);
         gemm_panels(&qkv[i0 * w3 + qo..], w3, qb, dh, n, kp, &mut s[..qb * n], n);
         for row in s[..qb * n].chunks_exact_mut(n) {
             softmax_row(row);
         }
         gemm_panels_ptr(&s[..qb * n], n, qb, n, dh, vp, out.add(i0 * d + qo), olen - (i0 * d + qo), d);
-        i0 += qb;
+    }
+}
+
+/// Multi-head grouped attention parallelized over `(group, head, q_block)` for full multi-core utilization even on
+/// long single-group full attention (e.g. N=4750, heads=10 on 8-96 cores).
+pub fn attention_grouped_par(qkv: &[f32], n: usize, g: usize, d: usize, heads: usize, att: &mut [f32]) {
+    let dh = d / heads;
+    // the fused 7-bit attention kernels are native only (qgemm_opt); the browser builds use the float path below
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::qgemm::dot7() && g >= 128 && dh <= crate::qgemm::G7 {
+        crate::qgemm::attention_q8_par(qkv, n, g, d, heads, att);
+        return;
+    }
+    let groups = n / g;
+    let ap = crate::par::SyncPtr::new(att);
+    let qb_step = if g >= 512 { 128 } else { QB };
+    let n_qblks = g.div_ceil(qb_step);
+    let gh = groups * heads;
+
+    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    {
+        // On Accelerate (AMX): for long full attention (g >= 512), pack contiguous Q/K/V [gh, g, dh] once per head
+        // (avoids 38x redundant strided repacking of K/V with ldb=3*d inside cblas_sgemm!), reuse TLS buffer (zero page
+        // faults), and parallelize over (head, q_block=192) with 4x-unrolled NEON softmax!
+        if g >= 512 {
+            thread_local! {
+                static AMX_QKV: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let w3 = 3 * d;
+            let head_sz = g * dh;
+            let total_qkv = 3 * gh * head_sz;
+            let qb_amx = 192usize;
+            let n_blks = g.div_ceil(qb_amx);
+            AMX_QKV.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.len() < total_qkv {
+                    buf.resize(total_qkv, 0.0);
+                }
+                let q_off = 0usize;
+                let k_off = gh * head_sz;
+                let v_off = 2 * gh * head_sz;
+                let bp = crate::par::SyncPtr::new(&mut buf[..total_qkv]);
+                crate::par::par_for(gh, &|i| {
+                    let (gi, h) = (i / heads, i % heads);
+                    let src = &qkv[gi * g * w3..(gi + 1) * g * w3];
+                    let (qo, ko, vo) = (h * dh, d + h * dh, 2 * d + h * dh);
+                    unsafe {
+                        let qd = bp.slice(q_off + i * head_sz, q_off + (i + 1) * head_sz);
+                        let kd = bp.slice(k_off + i * head_sz, k_off + (i + 1) * head_sz);
+                        let vd = bp.slice(v_off + i * head_sz, v_off + (i + 1) * head_sz);
+                        for r in 0..g {
+                            let row = &src[r * w3..];
+                            qd[r * dh..(r + 1) * dh].copy_from_slice(&row[qo..qo + dh]);
+                            kd[r * dh..(r + 1) * dh].copy_from_slice(&row[ko..ko + dh]);
+                            vd[r * dh..(r + 1) * dh].copy_from_slice(&row[vo..vo + dh]);
+                        }
+                    }
+                });
+                let total_tasks = gh * n_blks;
+                let qkv_c = &buf[..total_qkv];
+                crate::par::par_for(total_tasks, &|t| {
+                    let blk = t % n_blks;
+                    let i = t / n_blks;
+                    let (gi, h) = (i / heads, i % heads);
+                    let i0 = blk * qb_amx;
+                    let qb = qb_amx.min(g - i0);
+                    let qh = &qkv_c[q_off + i * head_sz + i0 * dh..];
+                    let kh = &qkv_c[k_off + i * head_sz..];
+                    let vh = &qkv_c[v_off + i * head_sz..];
+                    crate::scratch::with(|sc| {
+                        crate::scratch::grow(&mut sc.sc, qb * g);
+                        let s = &mut sc.sc[..qb * g];
+                        unsafe {
+                            accel::cblas_sgemm(101, 111, 112, qb as i32, g as i32, dh as i32, 1.0,
+                                               qh.as_ptr(), dh as i32, kh.as_ptr(), dh as i32, 0.0, s.as_mut_ptr(), g as i32);
+                            for row in s.chunks_exact_mut(g) {
+                                softmax_row(row);
+                            }
+                            let o = ap.ptr().add((gi * g + i0) * d + h * dh);
+                            accel::cblas_sgemm(101, 111, 111, qb as i32, dh as i32, g as i32, 1.0,
+                                               s.as_ptr(), g as i32, vh.as_ptr(), dh as i32, 0.0, o, d as i32);
+                        }
+                    });
+                });
+            });
+            return;
+        }
+        // Short groups (channel attention): parallelize directly over (group, head, q_block).
+        let total_tasks = gh * n_qblks;
+        crate::par::par_for(total_tasks, &|t| {
+            let blk = t % n_qblks;
+            let gh_idx = t / n_qblks;
+            let (gi, h) = (gh_idx / heads, gh_idx % heads);
+            let i0 = blk * qb_step;
+            let qb = qb_step.min(g - i0);
+            crate::scratch::with(|sc| {
+                crate::scratch::grow(&mut sc.sc, qb * g);
+                let q = &qkv[gi * g * 3 * d..(gi + 1) * g * 3 * d];
+                unsafe {
+                    let o = ap.ptr().add(gi * g * d);
+                    attention_head_qblock(q, g, d, dh, h, i0, qb, &[], &[], &mut sc.sc[..qb * g], o, ap.len() - gi * g * d);
+                }
+            });
+        });
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        // Pure Rust path: if many (group, head) pairs already saturate threads, keep per-thread scratch K/V packing.
+        let t = crate::par::threads();
+        if gh >= 2 * t || n_qblks <= 1 {
+            crate::par::par_for(gh, &|i| {
+                let (gi, h) = (i / heads, i % heads);
+                crate::scratch::with(|sc| {
+                    let np = g.div_ceil(NR) * NR * dh;
+                    crate::scratch::grow(&mut sc.kp, np);
+                    crate::scratch::grow(&mut sc.vp, np);
+                    crate::scratch::grow(&mut sc.sc, g.min(QB) * g);
+                    let q = &qkv[gi * g * 3 * d..(gi + 1) * g * 3 * d];
+                    unsafe {
+                        let o = ap.ptr().add(gi * g * d);
+                        attention_head(q, g, d, dh, h, o, ap.len() - gi * g * d, &mut sc.kp, &mut sc.vp, &mut sc.sc);
+                    }
+                });
+            });
+        } else {
+            // Few (group, head) pairs (e.g. full attention: groups=1, heads=10): prepack K/V per head in parallel,
+            // then parallelize over (group, head, q_block) so all cores stay 100% busy!
+            let np = g.div_ceil(NR) * NR * dh;
+            let mut kps = vec![0f32; gh * np];
+            let mut vps = vec![0f32; gh * np];
+            let kpp = crate::par::SyncPtr::new(&mut kps);
+            let vpp = crate::par::SyncPtr::new(&mut vps);
+            let w3 = 3 * d;
+            crate::par::par_for(gh, &|i| {
+                let (gi, h) = (i / heads, i % heads);
+                let q = &qkv[gi * g * w3..(gi + 1) * g * w3];
+                let (ko, vo) = (d + h * dh, 2 * d + h * dh);
+                unsafe {
+                    pack_bt(&q[ko..], w3, dh, g, kpp.slice(i * np, (i + 1) * np));
+                    pack_b(&q[vo..], w3, g, dh, 1.0, vpp.slice(i * np, (i + 1) * np));
+                }
+            });
+            let total_tasks = gh * n_qblks;
+            crate::par::par_for(total_tasks, &|idx| {
+                let blk = idx % n_qblks;
+                let i = idx / n_qblks;
+                let (gi, h) = (i / heads, i % heads);
+                let i0 = blk * qb_step;
+                let qb = qb_step.min(g - i0);
+                crate::scratch::with(|sc| {
+                    crate::scratch::grow(&mut sc.sc, qb * g);
+                    let q = &qkv[gi * g * w3..(gi + 1) * g * w3];
+                    unsafe {
+                        let o = ap.ptr().add(gi * g * d);
+                        attention_head_qblock(q, g, d, dh, h, i0, qb, &kps[i * np..(i + 1) * np],
+                                              &vps[i * np..(i + 1) * np], &mut sc.sc[..qb * g], o, ap.len() - gi * g * d);
+                    }
+                });
+            });
+        }
     }
 }
 
