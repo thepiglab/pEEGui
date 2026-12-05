@@ -35,7 +35,7 @@ Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordin
 
 ![Running the pEEG-Flow 6M encoder on a recording: the seizure lane fills in under the expert's label](docs/predict.gif)
 
-The model runs in the browser. This sample's patient is one the seizure head learnt from, so the agreement shown here flatters it.
+The model runs in the browser, on a patient the seizure head was not trained on.
 
 ### Head: montage, band or ratio
 
@@ -217,12 +217,14 @@ root = "/data/eeg/recordings"
 
 | File | Source | Length | Licence |
 |---|---|---|---|
-| `chbmit-chb01_03.edf` | CHB-MIT Scalp EEG Database | 4 min, one seizure | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
-| `siena-PN00-1.edf` | Siena Scalp EEG Database | 2.5 min, one seizure | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
-| `hmc-SN001.edf` | HMC Sleep Staging Database | 60 min, hypnogram | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
-| `eegmmidb-S001R04.edf` | EEG Motor Movement/Imagery Dataset | 2 min, left/right fist imagery | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
-| `adftd-sub-001.edf`, `adftd-sub-060.edf` | OpenNeuro ds004504 (Alzheimer's, FTD, controls) | 3 min each, group label | [CC0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `nmt-0000137.edf` | NMT-Events (Zenodo) | 4 min, 51 marked events | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `chbmit-chb22_20.edf` | CHB-MIT Scalp EEG Database | 4 min, one seizure | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| `siena-PN10-1.edf` | Siena Scalp EEG Database | 2.5 min, one seizure | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `hmc-SN131.edf` | HMC Sleep Staging Database | 60 min, hypnogram | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `eegmmidb-S090R04.edf` | EEG Motor Movement/Imagery Dataset | 2 min, left/right fist imagery | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| `adftd-sub-007.edf`, `adftd-sub-060.edf` | OpenNeuro ds004504 (Alzheimer's, FTD, controls) | 3 min each, group label | [CC0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `nmt-0000652.edf` | NMT-Events (Zenodo) | 4 min, 35 marked events | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+Every sample comes from a subject in the test split of the prediction heads, so no head was fitted on it, and none of these datasets is in an encoder's pretraining data.
 
 Excerpts; samples unchanged except the ADFTD files, converted from EEGLAB to 16-bit EDF. Sources, changes and citations:
 [eegview/samples/SOURCES.md](eegview/samples/SOURCES.md).
