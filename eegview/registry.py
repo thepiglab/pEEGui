@@ -25,9 +25,9 @@ SAMPLES_DIR = Path(__file__).resolve().parent / "samples"
 SAMPLES_ENTRY = {"id": "samples", "name": "PhysioNet samples", "format": "edf", "annotations": [],
                  "root": str(SAMPLES_DIR),
                  # mains frequency of each sample's recording site (the notch the model's conditioning uses)
-                 "line_freq_by_rec": {"chbmit-chb01_03.edf": 60.0, "eegmmidb-S001R04.edf": 60.0,
-                                      "siena-PN00-1.edf": 50.0, "hmc-SN001.edf": 50.0, "nmt-0000137.edf": 50.0,
-                                      "adftd-sub-001.edf": 50.0, "adftd-sub-060.edf": 50.0}}
+                 "line_freq_by_rec": {"chbmit-chb22_20.edf": 60.0, "eegmmidb-S090R04.edf": 60.0,
+                                      "siena-PN10-1.edf": 50.0, "hmc-SN131.edf": 50.0, "nmt-0000652.edf": 50.0,
+                                      "adftd-sub-007.edf": 50.0, "adftd-sub-060.edf": 50.0}}
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
