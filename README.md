@@ -3,7 +3,7 @@
 A browser viewer for EEG. Signal, annotations and quantitative measures side by side.
 It reads only the stretch on screen, so recordings stay where they are: on this machine, or on a cluster over ssh.
 
-![CHB-MIT recording at the onset of a seizure](docs/overview.png)
+![CHB-MIT recording at the onset of a seizure, with a model's seizure lane under the expert's label](docs/overview.png)
 
 ```bash
 git clone https://github.com/thepiglab/pEEGui.git && cd pEEGui
@@ -31,6 +31,12 @@ Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordin
 
 ![Scrolling into a seizure: traces, scalp map and numbers move together](docs/scroll.gif)
 
+### Run a model, and its answers sit under the expert's
+
+![Running the pEEG-Flow 6M encoder on a recording: the seizure lane fills in under the expert's label](docs/predict.gif)
+
+The model runs in the browser. This sample's patient is one the seizure head learnt from, so the agreement shown here flatters it.
+
 ### Head: montage, band or ratio
 
 ![Choosing what the head shows](docs/head.gif)
@@ -39,9 +45,9 @@ Opens `http://127.0.0.1:8772` with built-in synthetic and public sample recordin
 
 ![Shift-dragging across a stretch of EEG](docs/measure.gif)
 
-| Sleep, with its hypnogram | Dark theme, average reference, theta map |
+| Sleep: the hypnogram, and a model's stages under it | Dark theme, average reference, theta map |
 |---|---|
-| ![Two hours of a night's sleep](docs/sleep.png) | ![Siena recording in the dark theme](docs/dark.png) |
+| ![An hour of a night's sleep with the model's sleep stages](docs/sleep.png) | ![Siena recording in the dark theme](docs/dark.png) |
 
 ---
 
